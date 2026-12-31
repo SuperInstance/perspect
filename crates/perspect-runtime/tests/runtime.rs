@@ -68,17 +68,28 @@ fn second_snapshot() -> &'static str {
     lines.next().expect("fixture has two snapshot lines")
 }
 
-/// Publish an executable test script so it can never be exec'd while a
-/// writer still holds it: stage as `.part`, chmod, rename — the crate's own
-/// atomic-publish convention, here keeping the release-mode test race
-/// (`execve: Text file busy`) impossible.
+/// Publish an executable test script so the adapter never races the publish
+/// itself: stage as `.part`, chmod, rename (the crate's own atomic-publish
+/// convention), then ONE warm exec proves the inode is executable. On CI
+/// runners' filesystems a just-materialized file can answer execve with a
+/// transient ETXTBSY ("Text file busy"); settling it here keeps that race
+/// inside the harness instead of inside an assertion.
 fn publish_script(dir: &Path, tag: &str, body: &str) -> PathBuf {
     let script = dir.join(format!("{tag}.sh"));
     let stage = dir.join(format!("{tag}.sh.part"));
     write(&stage, body.as_bytes());
     fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).expect("chmod");
     fs::rename(&stage, &script).expect("rename");
-    script
+    for i in 0..200u32 {
+        match Command::new(&script).output() {
+            Ok(_) => return script,
+            Err(e) if e.raw_os_error() == Some(26) && i < 199 => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("spawn {}: {e}", script.display()),
+        }
+    }
+    panic!("{} never became executable", script.display());
 }
 
 /// A stand-in for the box instrument: identical contract, no live box needed.
