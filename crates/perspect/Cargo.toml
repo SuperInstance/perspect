@@ -1,0 +1,14 @@
+[package]
+name = "perspect"
+description = "Perspectives as measurable values: grade an observation encoding before you train on it — the E5 legibility battery as a library."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+repository = "https://github.com/SuperInstance/perspect"
+keywords = ["legibility", "encoding", "observation", "panel", "metrics"]
+categories = ["science"]
+
+[dependencies]
+# nothing. std only. no unsafe. no build.rs.

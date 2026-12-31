@@ -1,0 +1,191 @@
+# perspect
+
+**Perspectives as measurable values.** A perspective is what an observer
+can actually see — a window onto the world, plus the encoding that turns
+state into lit pixels. `perspect` grades perspectives instead of guessing
+at them: coverage, information per frame, reader accuracy, gradient
+contrast, and a verdict — **decorative / partially legible / legible**.
+
+It grew out of [`spasim-matrix`](https://github.com/SuperInstance/spasim-matrix)
+(E5), which asked whether a real vector field from the
+[`spasim`](https://crates.io/crates/spasim) universe was legible on an
+8×13 matrix. E5's answer was one field, one noise level, three encodings.
+`perspect` is that instrument rebuilt as a library — and it *reproduces E5
+bit-exactly* before generalizing it: the same field, the same numbers, the
+same confusion matrix, cell for cell (see `RESULTS-E6.md`, E6.0).
+
+```
+encoding     panel   px/frame  d-min   own acc  verdict
+hatched-2x2  8×13    104       2       0.865    partially legible
+hatch3x3     12×18   216       4       0.968    legible
+glyph3x5     12×30   360       5       0.996    legible
+```
+
+That is the geometry law, measured: noise tolerance is bought with pixels,
+and the accuracy you buy follows the alphabet's minimum Hamming distance —
+2, 4, 5 across the three rows.
+
+## Who this is for
+
+**Agent developers** — anyone choosing an observation function for partial
+observability. The battery tells you what a policy *can* learn through an
+encoding before you spend a training run on it: the confusion matrix is the
+error structure your learner inherits; the `own acc` column is its ceiling.
+Don't train on decorative observations.
+
+**Panel and device engineers** — tiny displays (LED matrices, badges, HUDs)
+carrying real telemetry. The noise sweep is the ageing/PWM sensitivity
+analysis: `hatched-2x2` falls off a cliff (legible at 2% per-pixel flips,
+decorative by 15%) while `pulse12`'s duty-cycle redundancy stays legible to
+15% — pick your encoding against *your* channel, not against a headline
+number. The geometry table is your panel-size purchase order.
+
+**The fleet** — this ecosystem's edge tooling. `csfl-sync` recipes are
+encodings on a wire; `plato-tile-encoder` tile codes are perspectives; the
+same battery grades them all. The long thread is the design note's thesis:
+*the universe is the embedding, the perspective is an address, the mind is
+an index* — and a perspective worth holding is one measured to be legible.
+
+## Quickstart
+
+The library has no dependencies; the lab drives the real `spasim` universe.
+
+```console
+$ cargo test                                   # 54 tests, E5 acceptance included
+$ cargo run --release -p perspect-lab -- e5     # the E5 reproduction
+$ cargo run --release -p perspect-lab -- noise-sweep
+$ cargo run --release -p perspect-lab -- fields
+$ cargo run --release -p perspect-lab -- geometry
+$ cargo run --release -p perspect-lab -- sheet # out/contact-sheet.ppm
+$ python3 tools/gen_results.py                  # regenerates RESULTS-E6.md
+```
+
+Grade an encoding against your own samples in ~15 lines:
+
+```rust
+use perspect::field::{self, Sample};
+use perspect::encode::Hatch2x2;
+use perspect::grade::{evaluate, GradeOptions};
+use perspect::panel::Layout;
+
+// Any (x, y, vx, vy) points: sim states, radio traffic, sensor deltas.
+let samples: Vec<Sample> = your_samples();
+
+let layout = Layout::e5();
+let bandwidth = field::default_bandwidth(&samples, &layout.grid);
+let f = field::build(&samples, bandwidth, &layout.grid);
+let report = evaluate(&Hatch2x2, &f.labels, &layout, &GradeOptions::default());
+println!("{}: {} (accuracy {})", report.encoding, report.verdict, report.accuracy_own);
+```
+
+Different question, same instrument:
+
+```rust
+// How does legibility decay as the panel ages?
+let mut opts = GradeOptions::default();
+opts.noise = 0.15;
+let r = evaluate(&Hatch2x2, &f.labels, &layout, &opts);   // -> 0.618, decorative
+
+// Does a bigger panel fix it?
+let r = evaluate(&Hatch3x3, &f.labels, &Layout::hatch3x3(), &GradeOptions::default());
+```
+
+## The battery
+
+One `evaluate` call measures, per encoding, against a labelled field:
+
+| metric | meaning |
+|---|---|
+| `frames` | frames the encoding needs per field state |
+| `stroke_coverage` | fraction of panel pixels lit, averaged over frames |
+| `info_bits_per_frame` | field state the encoding can carry per frame |
+| `accuracy` | 8-class direction accuracy of a nearest-centroid reader, trained on 32 clean random fields, tested on 64 noisy ones |
+| `accuracy_own` | the same against the classes the encoding can express |
+| `mag_accuracy` | magnitude accuracy against the groups it can express — the channel E5 never graded |
+| `directional_contrast` | agreement of true vs decoded adjacent-cell gradients, signed so a global inversion is penalised |
+| `directional_contrast_clean` | the same with noise off — separates the encoding's loss from the channel's |
+| `verdict` | **legible**: ≥70% own classes *and* ≥0.60 contrast; **partially legible**: one; **decorative**: neither |
+
+The reader protocol, the seeds, the draw order and the verdict rule are
+E5's, unchanged — that is what makes E6.0 an acceptance test rather than a
+vibe. `GradeOptions` parameterizes noise, trial counts and seeds; nothing
+else moves.
+
+## Measured highlights
+
+From `RESULTS-E6.md` (regenerate any time; every number is deterministic):
+
+- **E6.0 — the reproduction.** E5's whole published table and confusion
+  matrix reproduce exactly. The instrument generalizes *because* it first
+  regenerates.
+- **E6.1 — alphabet distance is the noise budget.** `hatched-2x2` (d=2):
+  1.000 → 0.865 → 0.618, decorative by 15% noise. `hatch3x3` (d=4):
+  decorative only at 20%. `glyph3x5` (d=5): *still legible at 20%*. And
+  `pulse12` — no distance at all, but massively redundant duty cycles —
+  legible to 15%. Two noise strategies: buy distance with pixels, or
+  redundancy with frames.
+- **E6.2 — the verdict generalizes across real fields.** Twin
+  counter-rotating rings, an incoherent scatter, an approaching duel: all
+  legible to `hatched-2x2` (contrast 0.605–0.789). E5's friendly ring,
+  at 0.579, was the *worst* of the four cases for hatching.
+- **E6.3 — the geometry law, as a purchase.** Distance 2→4→5 for
+  104→216→360 pixels buys 0.865→0.968→0.996 accuracy; delivered bits
+  62.2→69.7→71.7 against a 72-bit ceiling. The first doubling buys most
+  of what there is; the last one buys almost nothing.
+- **`threshold` was never useless.** Its magnitude channel reads at 0.997
+  at 5% noise — a nearly perfect 1-bit magnitude map, direction-blind.
+  E5's "decorative" verdict was true but incomplete; the battery now
+  grades both channels.
+
+## Layout
+
+```
+crates/perspect        the library — zero dependencies, no unsafe
+  rng        xorshift64* + FNV-1a (E5's, so the streams match)
+  panel      Panel / Frame / CellGrid / Layout — geometry as data
+  glyph      compass classes + alphabets: HATCH (d=2), HATCH3 (d=4), GLYPH_3X5 (d=5)
+  field      the sampler: point velocities -> per-cell labels
+  encode     the CellEncoding trait + five encodings + decoders
+  noise      the channel: per-pixel bit-flips in a fixed scan order
+  reader     the nearest-centroid classifier under test
+  grade      the battery: Report, Verdict, evaluate, sweeps
+  sheet      PPM contact sheets + ASCII panels + arrow grids
+crates/perspect-lab    the experiments — depends on spasim 0.5.0 (the E5 field source)
+  probe      E5's ring, ported line-for-line + twin-rings, scatter, duel
+  main       the E6.x experiment subcommands
+tools/gen_results.py   regenerates RESULTS-E6.md from the pinned runs
+tests/e5_acceptance.rs  the E5 numbers as permanent tests
+```
+
+## Extending: your own encoding
+
+Implement one trait; the battery, the sweeps and the verdicts work on it
+unchanged. `docs/ENCODINGS.md` walks through `Hatch3x3` — an eight-word
+code of lattice lines designed to double the noise tolerance of E5's
+alphabet — including the geometry check that keeps alphabets honest.
+
+## Evidence discipline
+
+E5's tags, kept: `[real]` for data out of the actual `spasim` universe,
+`[design]` for the sampling, encodings and metrics, `[unverified]` for the
+human judgement that has not been made. The ASCII previews and contact
+sheet make that judgement cheap to attempt; they do not make it. Every
+table in `RESULTS-E6.md` is regenerable from pinned seeds.
+
+## Status and roadmap
+
+- [x] E5 reproduced bit-exactly and pinned as tests (field, battery, confusion, digest)
+- [x] Noise sweep, field family, geometry law — E5's four caveats, answered
+- [x] Magnitude channel graded (threshold's hidden 0.997)
+- [x] ASCII previews + contact sheets — the [unverified] judgement, made inspectable
+- [ ] A battlefield probe (phasors, damage, planetary economy) — real stress for the sampler
+- [ ] Grading wire encodings (csfl-sync recipes, plato-tile-encoder tiles) — the same battery, byte budgets instead of pixel budgets
+- [ ] A `lens` mode: search the encoding gene family for the max-legible encoding under a given budget
+- [ ] A human legibility study — the judgement itself, finally made
+
+## License
+
+MIT (see `LICENSE`). Derived from `SuperInstance/spasim-matrix` (E5,
+MIT, © SuperInstance / Casey Digennaro) — its sampler, encodings, reader
+protocol and verdict rule are ported with lineage documented throughout;
+its published numbers are this crate's acceptance tests.
