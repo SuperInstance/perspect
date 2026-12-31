@@ -5,7 +5,7 @@
 [package]
 name = "perspect-runtime"
 description = "The perspect runtime: tail ground-truth streams, append united ticks to a hash-chained tape, serve shaped taps, and render frames only for present observers."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

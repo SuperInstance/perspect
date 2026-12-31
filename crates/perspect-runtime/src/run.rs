@@ -19,6 +19,23 @@
 //! A refusal is a commit too: the tape records `status = "refused"` for that
 //! source at that tick, so the absence of data is itself witnessed rather than
 //! invisible.
+//!
+//! Two operating conventions 0.2 adds, both std-only:
+//!
+//! * **Persisted tail offsets** ([`crate::offsets`]). Jsonl positions live in
+//!   `<tape>.offsets.json`, written atomically whenever a tail moves. On
+//!   restart a position is adopted only after the rotation checks pass
+//!   (same path, file not shrunk, first line's hash unchanged); anything
+//!   else logs a WARN and re-reads from genesis. A re-read is recoverable —
+//!   a mis-tail is not, so every doubt restarts the tail.
+//! * **The STOP file** (`touch STOP` next to the config, remove it to run
+//!   again). std cannot catch SIGINT/SIGTERM — real signal handling needs an
+//!   external crate or `unsafe`, both of which this crate refuses — so the
+//!   halting convention is the grid-poc collector's proven one: the loop
+//!   checks the file at every cycle boundary and inside each second of the
+//!   inter-cycle sleep. A STOP halt is a clean exit: counters log, the
+//!   pidfile is removed, the tape is left verified. SIGKILL can still leave
+//!   a stale pidfile; `check` shows it, as always.
 
 use std::fs;
 use std::path::PathBuf;
@@ -29,6 +46,7 @@ use perspect::tap::TimestampedRecord;
 use perspect::tick::{unite, united_digest, HlcStamp, Tick};
 
 use crate::conf::{Conf, SourceConf};
+use crate::offsets::{self, Offsets};
 use crate::site::{describe_shape, Outcome, RenderContext, Site};
 use crate::source::{self, Poll, PollStatus, Source};
 use crate::tape::{self, Tape};
@@ -37,7 +55,7 @@ use crate::{Counters, NAME, VERSION};
 /// How long to run and how loudly.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Cycles to run; `0` = run until the process is stopped.
+    /// Cycles to run; `0` = run until the STOP file halts the loop.
     pub cycles: u64,
     /// Seconds to sleep between cycles; `0` = never sleep (tests).
     pub interval_s: u64,
@@ -104,7 +122,14 @@ pub fn run(conf: &Conf, opts: &Options, log: &mut dyn FnMut(&str)) -> Result<Rep
         }
     }
 
-    let mut sources = source::build(conf);
+    // Persisted tail positions (0.2): read them before the adapters are
+    // built, so a jsonl tail resumes where the last process stopped — or
+    // restarts honestly from genesis when the rotation checks say it must.
+    let (mut tails, offset_warn) = Offsets::load(&offsets::path_for(&conf.runtime.tape));
+    if let Some(w) = offset_warn {
+        log(&format!("WARN {w}"));
+    }
+    let mut sources = source::build(conf, &mut tails, log);
     let mut buffers: Vec<Vec<TimestampedRecord>> = sources.iter().map(|_| Vec::new()).collect();
     let mut digest = Digest::new();
     let mut sites: Vec<Site> = conf
@@ -149,11 +174,27 @@ pub fn run(conf: &Conf, opts: &Options, log: &mut dyn FnMut(&str)) -> Result<Rep
         opts.cycles
     };
     let mut cycle: u64 = 0;
+    let mut stopped = false;
     // The daemon's own HLC line. Two commits inside one cycle would otherwise
     // share a stamp and tie in `unite` — `merge` is what keeps one node's line
     // strictly increasing, so the united order never depends on arrival.
     let mut last_stamp: Option<HlcStamp> = None;
     while cycle < max_cycles && fatal.is_empty() {
+        // The halting convention: STOP exists -> this run ends now, cleanly
+        // (counters below, pidfile removed at the end of this function). The
+        // file itself is left for the operator, grid-collector style.
+        if stop_present(conf) {
+            log(&format!(
+                "cycle {cycle}: STOP file {} seen — halting after {cycle} completed cycle(s)",
+                conf.runtime
+                    .stopfile
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ));
+            stopped = true;
+            break;
+        }
         let now_s = source::now_s();
         let now_ms = source::now_ms();
         let ts_token = source::now_ts_token();
@@ -300,10 +341,26 @@ pub fn run(conf: &Conf, opts: &Options, log: &mut dyn FnMut(&str)) -> Result<Rep
             }
         }
 
+        // Persist tail progress whenever it moved (a few lines of JSON, an
+        // atomic rename). Losing a write costs a re-read at worst — the
+        // rotation checks guard every resume — never a mis-tail.
+        for src in sources.iter() {
+            if let Some(st) = src.tail_state() {
+                tails.set(src.name(), &st);
+            }
+        }
+        if let Err(e) = tails.save() {
+            c.errors += 1;
+            log(&format!("WARN {}: {e}", tails.path().display()));
+        }
+
         cycle += 1;
         if cycle < max_cycles && opts.interval_s > 0 {
-            crate::boxstate::sleep_secs(opts.interval_s);
+            sleep_stop_aware(opts.interval_s, conf.runtime.stopfile.as_deref());
         }
+    }
+    if stopped {
+        log("halted on the STOP file — remove it to run again");
     }
 
     for site in sites.iter() {
@@ -435,6 +492,28 @@ fn record_value(r: &TimestampedRecord) -> Value {
     ])
 }
 
+/// Whether the configured halting file exists right now. No stopfile
+/// configured (only reachable through a hand-built `Conf`, never through
+/// `Conf::load`) means the loop runs to its `--cycles` bound only.
+fn stop_present(conf: &Conf) -> bool {
+    conf.runtime.stopfile.as_ref().is_some_and(|p| p.exists())
+}
+
+/// Sleep between cycles, waking in one-second slices to notice the STOP file:
+/// an unbounded run spends its life here, so this is what makes `touch STOP`
+/// mean "halt within about a second", not "halt when the interval expires".
+fn sleep_stop_aware(total_s: u64, stopfile: Option<&std::path::Path>) {
+    let mut slept = 0u64;
+    while slept < total_s {
+        let slice = (total_s - slept).min(1);
+        crate::boxstate::sleep_secs(slice);
+        slept += slice;
+        if stopfile.is_some_and(|p| p.exists()) {
+            return;
+        }
+    }
+}
+
 fn write_pidfile(path: &PathBuf) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -473,6 +552,34 @@ pub fn plan(conf: &Conf, probe: bool) -> (String, usize) {
         }
     ));
     s.push_str(&format!("out: {}\n", conf.runtime.out.display()));
+    s.push_str(&format!(
+        "stop: {}\n",
+        match &conf.runtime.stopfile {
+            None => "none".to_string(),
+            Some(p) if p.exists() => format!(
+                "{} PRESENT — a run would halt at its first cycle check",
+                p.display()
+            ),
+            Some(p) => p.display().to_string(),
+        }
+    ));
+    let off_path = offsets::path_for(&conf.runtime.tape);
+    let (store, off_warn) = Offsets::load(&off_path);
+    if let Some(w) = off_warn {
+        s.push_str(&format!("offsets: WARN {w}\n"));
+    }
+    s.push_str(&format!(
+        "offsets: {}{}\n",
+        off_path.display(),
+        if off_path.exists() {
+            ""
+        } else {
+            " (none yet — genesis tails)"
+        }
+    ));
+    for (name, st) in store.sources() {
+        s.push_str(&format!("  tail {name}: byte {}\n", st.offset));
+    }
     s.push_str(&format!("\nsources ({}):\n", conf.sources.len()));
     for src in &conf.sources {
         match src {

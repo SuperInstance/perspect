@@ -142,14 +142,24 @@ impl BoxState {
             // No clock in the payload: fall back to poll count * interval.
             (_, None) => self.snapshots.saturating_mul(self.interval_s),
         };
-        let mut values: Vec<(String, f64)> = Vec::new();
+        let mut values: Vec<(String, f64, Option<f64>)> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
         let mut records = Vec::new();
         for stream in &mut self.streams {
             match scan::path_number(text, &stream.spec.path) {
                 Some(raw) => {
-                    values.push((stream.spec.label.clone(), raw));
-                    records.push(stream.push(t, raw));
+                    // Same law as the jsonl adapter: a field with a second
+                    // declared path feeds vy from it, on the same unit/span.
+                    let raw_v = stream
+                        .spec
+                        .vy_path
+                        .as_ref()
+                        .and_then(|vy| scan::path_number(text, vy));
+                    if stream.spec.vy_path.is_some() && raw_v.is_none() {
+                        stream.note_missing_v();
+                    }
+                    values.push((stream.spec.label.clone(), raw, raw_v));
+                    records.push(stream.push_with_v(t, raw, raw_v));
                 }
                 None => {
                     stream.note_missing();
@@ -190,13 +200,13 @@ impl BoxState {
                 Value::Obj(
                     values
                         .iter()
-                        .map(|(label, raw)| {
+                        .map(|(label, raw, raw_v)| {
                             let stream = self
                                 .streams
                                 .iter()
                                 .find(|s| &s.spec.label == label)
                                 .expect("field");
-                            (label.clone(), stream.sample_value(*raw))
+                            (label.clone(), stream.sample_value(*raw, *raw_v))
                         })
                         .collect(),
                 ),

@@ -3,10 +3,19 @@
 //! Semantics, stated exactly (and pinned by `tests/runtime.rs`):
 //!
 //! * The tail remembers a **byte offset**. Each poll reads from it to the
-//!   current end of file and advances it past the **complete** lines only —
-//!   a trailing chunk with no `\n` is a half-written line, so it is left for
-//!   the next poll. Re-polling an idle file therefore yields zero records,
-//!   never duplicates.
+//!   current end of file (only the unread region is read) and advances it
+//!   past the **complete** lines only — a trailing chunk with no `\n` is a
+//!   half-written line, so it is left for the next poll. Re-polling an idle
+//!   file therefore yields zero records, never duplicates.
+//! * The position is **persistable**: [`crate::offsets`] records
+//!   `(path, offset, origin, counters, head-line hash)` next to the tape, so
+//!   a restart continues the tail where it stopped instead of re-reading the
+//!   stream from 0. A persisted position is only trusted when the file still
+//!   matches it (see the rotation checks in that module); otherwise the tail
+//!   restarts from genesis with a logged WARN. What resumes is the position,
+//!   the clock origin and the counters; a field's trend chain starts fresh
+//!   with the process, so the first post-restart sample carries no `vx`/
+//!   `vy` — the same no-direction convention as any stream's first sample.
 //! * A file that has **shrunk** below the recorded offset (truncated or
 //!   rotated in place) is re-read from byte 0 and the event is recorded on
 //!   the tape as `restarted`. The tail does not guess about rotation.
@@ -19,10 +28,14 @@
 //!   means the file has no clock: record time is then the accepted-line
 //!   index, which is honest ordering without pretending to a clock.
 
+use std::io::{Read, Seek};
+
 use fleet_cell::json::Value;
+use fleet_cell::sha256::sha256_hex;
 use perspect::tap::TimestampedRecord;
 
 use crate::conf::JsonlConf;
+use crate::offsets::TailState;
 use crate::scan;
 use crate::source::{FieldStream, Poll, PollStatus, Source};
 
@@ -41,6 +54,9 @@ pub struct JsonlTail {
     restarted: u64,
     origin: Option<f64>,
     index: u64,
+    /// sha256 of the file's first complete line, recorded as it was consumed
+    /// (the rotation witness — see [`crate::offsets`]).
+    head_sha: Option<String>,
 }
 
 impl JsonlTail {
@@ -68,6 +84,41 @@ impl JsonlTail {
             restarted: 0,
             origin: None,
             index: 0,
+            head_sha: None,
+        }
+    }
+
+    /// Adopt a persisted position the caller has already verified against the
+    /// file on disk ([`crate::offsets::check`]). A state earned on a
+    /// different path is refused — this tail starts from genesis instead.
+    pub fn restore(&mut self, st: &TailState) {
+        if st.path != self.conf.path {
+            return;
+        }
+        self.offset = st.offset;
+        self.origin = st.origin;
+        self.index = st.index;
+        self.lines = st.lines;
+        self.comments = st.comments;
+        self.blanks = st.blanks;
+        self.malformed = st.malformed;
+        self.restarted = st.restarted;
+        self.head_sha = st.head_sha256.clone();
+    }
+
+    /// The current resumable position, as the offsets store records it.
+    pub fn tail_state(&self) -> TailState {
+        TailState {
+            path: self.conf.path.clone(),
+            offset: self.offset,
+            origin: self.origin,
+            index: self.index,
+            lines: self.lines,
+            comments: self.comments,
+            blanks: self.blanks,
+            malformed: self.malformed,
+            restarted: self.restarted,
+            head_sha256: self.head_sha.clone(),
         }
     }
 
@@ -102,6 +153,15 @@ impl JsonlTail {
             .map(|(head, _partial)| head.len() + 1)
             .unwrap_or(0);
         self.offset += consumed as u64;
+        // The rotation witness: hash the file's first complete line the
+        // moment it is consumed, so a restart can prove the bytes before the
+        // offset are still the same bytes. Genesis only — a resumed tail
+        // (offset > 0) already carries its witness.
+        if before == 0 && self.head_sha.is_none() {
+            if let Some(first) = complete.first() {
+                self.head_sha = Some(sha256_hex(format!("{first}\n").as_bytes()));
+            }
+        }
 
         let mut records = Vec::new();
         let mut series: Vec<Value> = Vec::new();
@@ -128,12 +188,20 @@ impl JsonlTail {
                 (Some(a), Some(v)) => ((v - a).max(0.0)).round() as u64,
                 (_, None) => self.index,
             };
-            let mut values: Vec<(String, f64)> = Vec::new();
+            let mut values: Vec<(String, f64, Option<f64>)> = Vec::new();
             for stream in &mut self.streams {
                 match scan::path_number(line, &stream.spec.path) {
-                    Some(raw_v) => {
-                        values.push((stream.spec.label.clone(), raw_v));
-                        records.push(stream.push(t, raw_v));
+                    Some(raw) => {
+                        let raw_v = stream
+                            .spec
+                            .vy_path
+                            .as_ref()
+                            .and_then(|vy| scan::path_number(line, vy));
+                        if stream.spec.vy_path.is_some() && raw_v.is_none() {
+                            stream.note_missing_v();
+                        }
+                        values.push((stream.spec.label.clone(), raw, raw_v));
+                        records.push(stream.push_with_v(t, raw, raw_v));
                     }
                     None => stream.note_missing(),
                 }
@@ -147,13 +215,13 @@ impl JsonlTail {
             let fields = Value::Obj(
                 values
                     .iter()
-                    .map(|(label, raw)| {
+                    .map(|(label, raw, raw_v)| {
                         let st = self
                             .streams
                             .iter()
                             .find(|s| &s.spec.label == label)
                             .expect("label came from a stream");
-                        (label.clone(), st.sample_value(*raw))
+                        (label.clone(), st.sample_value(*raw, *raw_v))
                     })
                     .collect(),
             );
@@ -172,6 +240,13 @@ impl JsonlTail {
             ("blanks".to_string(), Value::num_u(self.blanks)),
             ("malformed".to_string(), Value::num_u(self.malformed)),
             ("restarted_total".to_string(), Value::num_u(self.restarted)),
+            (
+                "head_sha256".to_string(),
+                self.head_sha
+                    .as_deref()
+                    .map(|s| Value::Str(s.to_string()))
+                    .unwrap_or(Value::Null),
+            ),
             ("series".to_string(), Value::Arr(series)),
         ];
         (records, detail)
@@ -213,7 +288,10 @@ impl Source for JsonlTail {
         };
         let mut restarted = false;
         if size < self.offset {
+            // Truncated or rotated in place: everything the offset and the
+            // head witness knew is void. Genesis, counted and said on the tape.
             self.offset = 0;
+            self.head_sha = None;
             self.restarted += 1;
             restarted = true;
         }
@@ -225,12 +303,20 @@ impl Source for JsonlTail {
             p.measurement = measurement;
             return p;
         }
-        let bytes = match std::fs::read(&self.conf.path) {
-            Ok(b) => b,
+        // Read only the unread region: the 0.1 line read the whole file and
+        // sliced it, so every poll cost O(file). Same bytes, O(new) work.
+        let mut f = match std::fs::File::open(&self.conf.path) {
+            Ok(f) => f,
             Err(e) => return Poll::refused(format!("{}: {e}", self.conf.path.display())),
         };
-        let start = (self.offset as usize).min(bytes.len());
-        let tail = String::from_utf8_lossy(&bytes[start..]).to_string();
+        let mut bytes = Vec::new();
+        if f.seek(std::io::SeekFrom::Start(self.offset))
+            .and_then(|_| f.read_to_end(&mut bytes))
+            .is_err()
+        {
+            return Poll::refused(format!("{}: read failed", self.conf.path.display()));
+        }
+        let tail = String::from_utf8_lossy(&bytes).to_string();
         let (records, mut detail) = self.read_chunk(&tail);
         measurement.append(&mut detail);
         let status = if records.is_empty() {
@@ -243,6 +329,10 @@ impl Source for JsonlTail {
             status,
             measurement,
         }
+    }
+
+    fn tail_state(&self) -> Option<TailState> {
+        Some(JsonlTail::tail_state(self))
     }
 }
 
@@ -327,5 +417,83 @@ mod tests {
         let (recs, _) = t.read_chunk(chunk);
         assert_eq!(recs.len(), 2);
         assert_eq!((recs[0].t, recs[1].t), (0, 1));
+    }
+
+    #[test]
+    fn the_head_line_is_hashed_as_a_rotation_witness() {
+        let mut t = JsonlTail::new(&conf("unix_ts"), 1);
+        assert_eq!(t.tail_state().head_sha256, None);
+        let two = format!("{}\n{}\n", line(100.0, 20_000_000), line(130.0, 24_000_000));
+        t.read_chunk(&two);
+        let want = sha256_hex(format!("{}\n", line(100.0, 20_000_000)).as_bytes());
+        assert_eq!(t.tail_state().head_sha256.as_deref(), Some(want.as_str()));
+        // A later chunk (resumed tail) never re-earns the witness.
+        t.read_chunk(&format!("{}\n", line(160.0, 26_000_000)));
+        assert_eq!(t.tail_state().head_sha256.as_deref(), Some(want.as_str()));
+    }
+
+    #[test]
+    fn a_restored_tail_continues_where_the_first_stopped() {
+        let mut a = JsonlTail::new(&conf("unix_ts"), 1);
+        a.read_chunk(&format!("{}\n", line(1000.0, 8_000_000)));
+        a.read_chunk(&format!("{}\n", line(1030.0, 20_000_000)));
+        let st = a.tail_state();
+        // A second process with the persisted position sees only new lines,
+        // and its clock/index/counters continue from the stored ones.
+        let mut b = JsonlTail::new(&conf("unix_ts"), 1);
+        b.restore(&st);
+        assert_eq!(b.offset(), st.offset);
+        let (recs, _) = b.read_chunk(&format!("{}\n", line(1060.0, 24_000_000)));
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].t, 60, "origin survived: the clock did not restart");
+        // Documented restart semantics: the position, the clock origin and the
+        // counters resume; the in-memory trend chain does not — the first
+        // post-restart sample has no `vx`, exactly like any stream's first
+        // sample ever. The next sample chains normally from there.
+        assert_eq!(recs[0].vx, 0.0, "trend chains restart with the process");
+        let (recs3, _) = b.read_chunk(&format!("{}\n", line(1090.0, 40_000_000)));
+        assert!(
+            recs3[0].vx > 0.0,
+            "the trend continues from the resumed level"
+        );
+        assert_eq!(b.lines(), 4);
+        assert_eq!(b.tail_state(), {
+            let mut want = st.clone();
+            want.offset = b.offset();
+            want.lines = 4;
+            want.index = 4;
+            want
+        });
+        // A state earned on a different path is refused, not adopted.
+        let mut mut_st = st.clone();
+        mut_st.path = PathBuf::from("elsewhere.jsonl");
+        let mut c = JsonlTail::new(&conf("unix_ts"), 1);
+        c.restore(&mut_st);
+        assert_eq!(c.offset(), 0);
+    }
+
+    #[test]
+    fn a_second_channel_feeds_vy_through_the_same_span() {
+        let mut spec = field_spec("w:rails_uw>VDD_GPU:uw2w:0:40").unwrap();
+        spec.vy_path = Some("north".to_string());
+        let mut cf = conf("unix_ts");
+        cf.fields = vec![spec];
+        let mut t = JsonlTail::new(&cf, 1);
+        // The vy member lives beside the main path in the same line.
+        let (a, _) =
+            t.read_chunk("{\"unix_ts\":100,\"rails_uw\":{\"VDD_GPU\":8000000},\"north\":0}\n");
+        assert_eq!((a[0].x, a[0].vy), (0.2, 0.0), "first sample: no delta yet");
+        // north rides the same unit+span law: 16 W stored the way the rail is
+        // stored (µW), 16000000 raw -> display 16 -> level 0.4.
+        let (b, _) = t.read_chunk(
+            "{\"unix_ts\":130,\"rails_uw\":{\"VDD_GPU\":8000000},\"north\":16000000}\n",
+        );
+        assert_eq!(b[0].vx, 0.0, "flat rail: no east trend");
+        assert!(
+            b[0].vy > 0.0,
+            "rising north: vy is the second channel's delta"
+        );
+        // 16 of span 0..40 = level 0.4, from 0.0 -> vy = 0.4 exactly.
+        assert!((b[0].vy - 0.4).abs() < 1e-9, "vy = {:?}", b[0].vy);
     }
 }

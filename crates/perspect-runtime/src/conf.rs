@@ -3,14 +3,20 @@
 //! Format `[design]` — line-based, hand-parsed, no TOML dependency:
 //!
 //! ```ini
-//! # comments start with '#' or ';'; blank lines are ignored
-//! [runtime]
+//! # whole-line comments start with '#' or ';'; blank lines are ignored.
+//! # a trailing '#', outside double quotes, starts an inline comment on any
+//! # line; values that legitimately contain a '#' go in double quotes.
+//! [runtime]                      # section headers take trailing comments too
 //! node = 1                     # HLC node id (u64) — the daemon's own identity
 //! interval_s = 12              # default poll cadence for every source
 //! retention = 256              # records kept per source for the taps
 //! tape = tape/runtime.jsonl    # hash-chained tick tape (tape.py format)
 //! out = out                    # where per-site frames are written
 //! pidfile = runtime.pid        # optional: written on start, removed on exit
+//! stopfile = STOP              # optional halting convention (default: the
+//!                              # file named STOP next to this config —
+//!                              # touch it and the daemon exits after its
+//!                              # current cycle; remove it to run again)
 //!
 //! [source.thor]                # NAME is what sites and the tape call it
 //! kind = boxstate
@@ -25,6 +31,7 @@
 //! path = stream.jsonl
 //! ts_key = unix_ts             # where time lives; empty = line index
 //! field = watts:rails_uw>VDD_GPU:uw2w:0:40
+//! field = ship:s0>x:raw:-4500:4500:s0>y   # optional 2nd path feeds vy
 //!
 //! [site.dashboard]             # an observer that pulls renders
 //! source = thor,stream         # which sources' windows this tap sees
@@ -40,6 +47,14 @@
 //!
 //! Keys repeat only for `field`. Anything unknown, missing, duplicated, or
 //! unresolvable is reported — with the line number — instead of guessed.
+//!
+//! `field = LABEL:PATH:UNIT[:LOW:HIGH][:VY_PATH]` — the optional trailing
+//! `VY_PATH` names a second numeric member of the same sample (a north/south
+//! position, a second rail, whatever). When present, the field's record
+//! carries `vy = Δlevel(VY_PATH)` on the SAME unit and span as `PATH`; when
+//! absent, `vy = 0` exactly as in 0.1. One path part may not contain `:` in
+//! any form, so a 4th part is unambiguously the vy path and a 6th part can
+//! only be the vy path after a `LOW:HIGH` pair.
 
 use std::path::{Path, PathBuf};
 
@@ -60,6 +75,11 @@ pub struct FieldSpec {
     /// `(low, high)` of the field's meaningful range: the level `x` is the
     /// clamped fraction of this span. `None` means x = the raw display value.
     pub span: Option<(f64, f64)>,
+    /// Optional second numeric member of the same sample (`>`-path). When
+    /// set, the field's record carries `vy = Δlevel(vy_path)` mapped through
+    /// the same unit and span as `path` — the north/south half of the
+    /// direction channel. `None` (every 0.1 config) keeps `vy = 0`.
+    pub vy_path: Option<String>,
 }
 
 /// The unit conversions the fleet's `/v1` schemas need, named after the
@@ -122,14 +142,20 @@ impl Unit {
     }
 }
 
-/// `LABEL:PATH:UNIT[:LOW:HIGH]`.
+/// `LABEL:PATH:UNIT[:LOW:HIGH][:VY_PATH]` — 3, 4, 5 or 6 parts:
+/// `L:P:U`, `L:P:U:VYP`, `L:P:U:LO:HI`, `L:P:U:LO:HI:VYP`.
 pub fn field_spec(value: &str) -> Result<FieldSpec, String> {
     let parts: Vec<&str> = value.split(':').collect();
-    if parts.len() != 3 && parts.len() != 5 {
+    if parts.len() < 3 || parts.len() > 6 {
         return Err(format!(
-            "field `{value}`: want LABEL:PATH:UNIT or LABEL:PATH:UNIT:LOW:HIGH"
+            "field `{value}`: want LABEL:PATH:UNIT[:LOW:HIGH][:VY_PATH] (3, 4, 5 or 6 `:`-parts)"
         ));
     }
+    // 4th/6th part is the vy path; a 5-part spec is the frozen 0.1 span form.
+    let vy_part = match parts.len() {
+        4 | 6 => Some(parts[parts.len() - 1]),
+        _ => None,
+    };
     let label = parts[0];
     if label.is_empty()
         || !label
@@ -152,7 +178,20 @@ pub fn field_spec(value: &str) -> Result<FieldSpec, String> {
         return Err(format!("field path `{path}`: empty"));
     }
     let unit = Unit::parse(parts[2])?;
-    let span = if parts.len() == 5 {
+    let vy_path = match vy_part {
+        Some(v) => {
+            if v.is_empty() || v.contains(':') {
+                return Err(format!(
+                    "field `{value}`: VY_PATH must be one non-empty `>`-path, no `:`"
+                ));
+            }
+            Some(v.to_string())
+        }
+        None => None,
+    };
+    let span = if parts.len() >= 5 {
+        // A 5- or 6-part spec carries LOW:HIGH at parts[3..5]; the 6th part,
+        // when present, is the vy path (checked above).
         let low: f64 = parts[3]
             .parse()
             .map_err(|_| format!("field `{value}`: LOW is not a number: `{}`", parts[3]))?;
@@ -172,6 +211,7 @@ pub fn field_spec(value: &str) -> Result<FieldSpec, String> {
         path: path.to_string(),
         unit,
         span,
+        vy_path,
     })
 }
 
@@ -190,6 +230,12 @@ pub struct Runtime {
     pub out: PathBuf,
     /// Optional pid file, written at start and removed at clean exit.
     pub pidfile: Option<PathBuf>,
+    /// Halting convention: while this file exists the daemon exits after its
+    /// current cycle (std cannot catch signals — see the module docs of
+    /// `crate::run`). `Conf::load` defaults it to `STOP` next to the config
+    /// file. The daemon never removes it: clearing STOP is the operator's
+    /// call, the family precedent from the grid-poc collector.
+    pub stopfile: Option<PathBuf>,
 }
 
 impl Default for Runtime {
@@ -201,6 +247,7 @@ impl Default for Runtime {
             tape: PathBuf::from("tape/runtime.jsonl"),
             out: PathBuf::from("out"),
             pidfile: None,
+            stopfile: None,
         }
     }
 }
@@ -432,6 +479,15 @@ impl Conf {
         if let Some(base) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             conf.resolve_against(base);
         }
+        // The halting convention defaults to a `STOP` file next to the
+        // config (a bare relative config name: in the current directory).
+        if conf.runtime.stopfile.is_none() {
+            let base = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            conf.runtime.stopfile = Some(base.join("STOP"));
+        }
         Ok(conf)
     }
 
@@ -450,6 +506,7 @@ impl Conf {
         self.runtime.tape = join(&self.runtime.tape);
         self.runtime.out = join(&self.runtime.out);
         self.runtime.pidfile = self.runtime.pidfile.as_ref().map(&join);
+        self.runtime.stopfile = self.runtime.stopfile.as_ref().map(&join);
         for s in &mut self.sources {
             match s {
                 // A bare program name (no '/') is a PATH lookup, not a file
@@ -512,8 +569,18 @@ pub fn parse(text: &str) -> Result<Conf, Vec<String>> {
 
     for (idx, raw) in text.lines().enumerate() {
         let line = idx + 1;
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+        // Cut inline `#` comments (outside double quotes) before anything
+        // else, so `[runtime]  # loop` and `node = 7 # id` are legal. A
+        // quote opened and never closed is an error, not a guessed comment.
+        let (cut, quote_open) = strip_inline_comment(raw);
+        if quote_open {
+            errs.push(format!(
+                "line {line}: unterminated `\"` — close the quote or move the `#`"
+            ));
+            continue;
+        }
+        let t = cut.trim();
+        if t.is_empty() || t.starts_with(';') {
             continue;
         }
         if t.starts_with('[') {
@@ -553,7 +620,13 @@ pub fn parse(text: &str) -> Result<Conf, Vec<String>> {
             continue;
         }
         let (k, v) = match t.split_once('=') {
-            Some(kv) => (kv.0.trim().to_string(), kv.1.trim().to_string()),
+            Some(kv) => match unquote_value(kv.1.trim()) {
+                Ok(v) => (kv.0.trim().to_string(), v),
+                Err(e) => {
+                    errs.push(format!("line {line}: {e}"));
+                    continue;
+                }
+            },
             None => {
                 errs.push(format!("line {line}: not a `key = value` line: `{t}`"));
                 continue;
@@ -635,6 +708,43 @@ pub fn parse(text: &str) -> Result<Conf, Vec<String>> {
         })
     } else {
         Err(errs)
+    }
+}
+
+/// Cut an inline comment: everything up to the first `#` that appears outside
+/// a double-quoted span is kept; the flag says whether a quote was left open
+/// at end of line (an error the caller reports). `;` stays whole-line only.
+fn strip_inline_comment(line: &str) -> (String, bool) {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                out.push(ch);
+            }
+            '#' if !quoted => return (out, false),
+            _ => out.push(ch),
+        }
+    }
+    (out, quoted)
+}
+
+/// Unwrap a fully double-quoted value, so `path = "odd # name.json"` keeps
+/// its `#`. This grammar has no escapes: a value that starts with `"` must
+/// end with one, and everything between is literal.
+fn unquote_value(v: &str) -> Result<String, String> {
+    if v.starts_with('"') {
+        let b = v.as_bytes();
+        if b.len() >= 2 && b[b.len() - 1] == b'"' {
+            Ok(v[1..v.len() - 1].to_string())
+        } else {
+            Err(format!(
+                "value `{v}`: starts with a quote but does not end with one"
+            ))
+        }
+    } else {
+        Ok(v.to_string())
     }
 }
 
@@ -735,7 +845,15 @@ fn fields_of(name: &str, keys: &Keys<'_>, errs: &mut Vec<String>) -> Vec<FieldSp
 fn runtime_section(keys: &Keys<'_>, errs: &mut Vec<String>) -> Runtime {
     reject_unknown(
         keys,
-        &["node", "interval_s", "retention", "tape", "out", "pidfile"],
+        &[
+            "node",
+            "interval_s",
+            "retention",
+            "tape",
+            "out",
+            "pidfile",
+            "stopfile",
+        ],
         "[runtime]",
         errs,
     );
@@ -751,6 +869,9 @@ fn runtime_section(keys: &Keys<'_>, errs: &mut Vec<String>) -> Runtime {
         .map(PathBuf::from)
         .unwrap_or(out.out);
     out.pidfile = opt_num::<String>(keys, "pidfile", "[runtime]", errs)
+        .flatten()
+        .map(PathBuf::from);
+    out.stopfile = opt_num::<String>(keys, "stopfile", "[runtime]", errs)
         .flatten()
         .map(PathBuf::from);
     if out.retention == 0 {
@@ -1173,7 +1294,12 @@ presence = presence/auditor.watch
         assert!(field_spec("w:rails_uw>VDD_GPU:uw2w:40:0").is_err());
         assert!(field_spec("w:rails_uw>VDD_GPU:nope").is_err());
         assert!(field_spec("1bad:a:b").is_err());
-        assert!(field_spec("a:b:raw:1").is_err());
+        // 0.2: a 4th part is now the vy path (0.1 rejected 4-part specs).
+        assert_eq!(
+            field_spec("a:b:raw:1").unwrap().vy_path.as_deref(),
+            Some("1")
+        );
+        assert!(field_spec("a:b:raw:1:2:3:4").is_err());
         assert_eq!(field_spec("a:b:raw").unwrap().span, None);
         assert_eq!(Unit::KiBToGiB.divisor(), 1_048_576.0);
     }
@@ -1186,6 +1312,66 @@ presence = presence/auditor.watch
         assert!(LayoutConf::parse("4,6,3").is_err());
         assert!(LayoutConf::parse("0,6,3,5").is_err());
         assert!(LayoutConf::parse("999,999,9,9").is_err());
+    }
+
+    #[test]
+    fn inline_comments_are_cut_and_quoted_values_keep_their_hash() {
+        let text = "\n[runtime]  # the loop\nnode = 7 # HLC id\ninterval_s = 5\nretention = 64\ntape = t\nout = o\npidfile = \"run#1.pid\" # a quoted hash is content\n; whole-line semicolons stay whole-line\n\n[source.s]\nkind = jsonl  # the stream\npath = s.jsonl\nfield = w:a>b:raw # field specs cut cleanly\n\n[site.x]\nsource = s\nwindow = 10\nstride = 1\nreduction = mean\nencoding = hatch2x2\nlayout = e5\n";
+        let c = parse(text).expect("inline comments must parse");
+        assert_eq!(c.runtime.node, 7);
+        assert_eq!(c.runtime.pidfile, Some(PathBuf::from("run#1.pid")));
+        assert_eq!(c.sources.len(), 1);
+        let j = match &c.sources[0] {
+            SourceConf::Jsonl(j) => j,
+            _ => panic!("expected jsonl"),
+        };
+        assert_eq!(j.fields[0].path, "a>b");
+        // An unterminated quote is reported, not guessed around.
+        let bad = "[runtime]\nnode = 1\ninterval_s = 1\nretention = 1\ntape = t\nout = o\n[source.s]\nkind = jsonl\npath = \"oops.jsonl\nfield = w:a>b:raw\n";
+        let errs = parse(bad).expect_err("must not parse");
+        let joined = errs.join("\n");
+        assert!(joined.contains("unterminated"), "{joined}");
+    }
+
+    #[test]
+    fn field_specs_take_an_optional_vy_path() {
+        let f = field_spec("s:s0>x:raw:-4500:4500:s0>y").unwrap();
+        assert_eq!(f.vy_path.as_deref(), Some("s0>y"));
+        assert_eq!(f.span, Some((-4500.0, 4500.0)));
+        let g = field_spec("s:s0>x:raw:s0>y").unwrap();
+        assert_eq!(g.vy_path.as_deref(), Some("s0>y"));
+        assert_eq!(g.span, None);
+        // The 0.1 forms parse exactly as before: no vy path.
+        assert_eq!(
+            field_spec("w:rails_uw>VDD_GPU:uw2w:0:40").unwrap().vy_path,
+            None
+        );
+        assert_eq!(field_spec("w:rails_uw>VDD_GPU:uw2w").unwrap().vy_path, None);
+        // Bad shapes stay errors: empty vy paths, a non-numeric span, 7 parts.
+        assert!(field_spec("a:b:raw:").is_err());
+        assert!(field_spec("a:b:raw:0:1:").is_err());
+        assert!(field_spec("a:b:raw:x:y:z").is_err());
+        assert!(field_spec("a:b:raw:a:b:c:d").is_err());
+    }
+
+    #[test]
+    fn load_defaults_the_stop_file_next_to_the_config() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "perspect-runtime-conf-{}-stopfile",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("runtime.conf");
+        std::fs::write(&p, GOOD).unwrap();
+        let c = Conf::load(&p).expect("GOOD loads");
+        assert_eq!(c.runtime.stopfile, Some(dir.join("STOP")));
+        // An explicit key wins, resolved against the config directory.
+        std::fs::write(&p, GOOD.replace("out = o\n", "out = o\nstopfile = HALT\n")).unwrap();
+        let c = Conf::load(&p).expect("explicit stopfile loads");
+        assert_eq!(c.runtime.stopfile, Some(dir.join("HALT")));
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

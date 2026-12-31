@@ -12,7 +12,10 @@
 //!             x      = level,
 //!             y      = the field's slot index in `field =` order,
 //!             vx     = this level minus the field's previous level,
-//!             vy     = 0 )
+//!             vy     = 0, unless the field declares a second numeric path
+//!                    (`LABEL:PATH:UNIT[:LOW:HIGH][:VY_PATH]`): then vy is
+//!                    that path's level minus its previous level, mapped
+//!                    through the same unit and span as the first )
 //! ```
 //!
 //! So on a panel: **+x is the field's level** across its declared range, one
@@ -138,6 +141,13 @@ pub trait Source {
     /// Read the stream once. Must not block: v1 adapters are snapshot
     /// readers (one command run, or one file tail from an offset).
     fn poll(&mut self, now_s: u64) -> Poll;
+
+    /// The resumable tail position of a file-tailing adapter, for the
+    /// persisted-offsets store (see [`crate::offsets`]). Snapshot-command
+    /// sources have none, which is the default.
+    fn tail_state(&self) -> Option<crate::offsets::TailState> {
+        None
+    }
 }
 
 /// Per-field state: the slot it owns on the panel and its previous level.
@@ -149,10 +159,14 @@ pub struct FieldStream {
     pub slot: usize,
     /// Previous level, for `vx`.
     prev: Option<f64>,
+    /// Previous second-channel level, for `vy` (`None` until one is seen).
+    prev_v: Option<f64>,
     /// Samples pushed.
     accepted: u64,
     /// Samples where the path was absent from the payload.
     missing: u64,
+    /// Samples where the vy path was absent although one was configured.
+    missing_v: u64,
 }
 
 impl FieldStream {
@@ -162,8 +176,10 @@ impl FieldStream {
             spec,
             slot,
             prev: None,
+            prev_v: None,
             accepted: 0,
             missing: 0,
+            missing_v: 0,
         }
     }
 
@@ -196,26 +212,57 @@ impl FieldStream {
         self.missing += 1;
     }
 
-    /// Map one sample: raw value at stream time `t` -> the record.
+    /// Note that a sample did not carry this field's vy path.
+    pub fn note_missing_v(&mut self) {
+        self.missing_v += 1;
+    }
+
+    /// How many samples lacked the configured vy path.
+    pub fn missing_v(&self) -> u64 {
+        self.missing_v
+    }
+
+    /// Map one sample: raw value at stream time `t` -> the record. Without a
+    /// second channel this is the 0.1 mapping unchanged: `vy = 0`.
     pub fn push(&mut self, t: u64, raw: f64) -> TimestampedRecord {
+        self.push_with_v(t, raw, None)
+    }
+
+    /// Map one sample that may also carry the field's second channel
+    /// (`spec.vy_path`'s raw value). `vy` is that path's level delta on the
+    /// same unit and span as the first channel — a rising north position
+    /// points the cell north. `None` (no vy configured, or a sample without
+    /// the member) keeps `vy = 0.0`, exactly the 0.1 behaviour.
+    pub fn push_with_v(&mut self, t: u64, raw: f64, raw_v: Option<f64>) -> TimestampedRecord {
         let level = self.level_of(raw);
         let vx = level - self.prev.unwrap_or(level);
         self.prev = Some(level);
+        let vy = match raw_v {
+            Some(rv) => {
+                let lv = self.level_of(rv);
+                let d = lv - self.prev_v.unwrap_or(lv);
+                self.prev_v = Some(lv);
+                d
+            }
+            None => 0.0,
+        };
         self.accepted += 1;
         TimestampedRecord {
             t,
             x: level,
             y: self.slot as f64,
             vx,
-            vy: 0.0,
+            vy,
         }
     }
 
     /// The tape's record of one field of one sample: what was read, where it
     /// came from, and what the mapping made of it. Raw is the stored number,
-    /// display is the unit-converted one, level is the panel position.
-    pub fn sample_value(&self, raw: f64) -> Value {
-        Value::obj(vec![
+    /// display is the unit-converted one, level is the panel position. A
+    /// field with a vy path also carries the second channel's raw and level,
+    /// so the two-direction read stays re-auditable from the tape alone.
+    pub fn sample_value(&self, raw: f64, raw_v: Option<f64>) -> Value {
+        let mut pairs = vec![
             ("path", Value::Str(self.spec.path.clone())),
             ("unit", Value::Str(self.spec.unit.label().to_string())),
             ("raw", Value::num_f(raw)),
@@ -228,12 +275,35 @@ impl FieldStream {
                     None => Value::Null,
                 },
             ),
-        ])
+        ];
+        if let Some(vp) = &self.spec.vy_path {
+            pairs.push(("vy_path", Value::Str(vp.clone())));
+            pairs.push(("raw_v", raw_v.map(Value::num_f).unwrap_or(Value::Null)));
+            pairs.push((
+                "level_v",
+                raw_v
+                    .map(|v| Value::num_f(self.level_of(v)))
+                    .unwrap_or(Value::Null),
+            ));
+        }
+        Value::obj(pairs)
     }
 }
 
-/// Build the adapters a config declares, in file order.
-pub fn build(conf: &crate::conf::Conf) -> Vec<Box<dyn Source>> {
+/// Build the adapters a config declares, in file order, resuming every
+/// jsonl tail from its persisted position — but only when that position
+/// still matches the file on disk (same path, size not shrunk, first line
+/// unchanged, see [`crate::offsets::check`]). A position that fails any
+/// check is dropped with a WARN and the tail restarts from byte 0: a
+/// re-read is recoverable, a mis-tail is not.
+///
+/// `log` receives the resume and WARN lines so the CLI prints them and
+/// tests can assert on them.
+pub fn build(
+    conf: &crate::conf::Conf,
+    tails: &mut crate::offsets::Offsets,
+    log: &mut dyn FnMut(&str),
+) -> Vec<Box<dyn Source>> {
     conf.sources
         .iter()
         .map(|s| match s {
@@ -242,8 +312,37 @@ pub fn build(conf: &crate::conf::Conf) -> Vec<Box<dyn Source>> {
                     as Box<dyn Source>
             }
             SourceConf::Jsonl(c) => {
-                Box::new(crate::jsonl::JsonlTail::new(c, conf.runtime.interval_s))
-                    as Box<dyn Source>
+                let mut tail = crate::jsonl::JsonlTail::new(c, conf.runtime.interval_s);
+                if let Some(st) = tails.get(&c.name) {
+                    if st.path != c.path {
+                        log(&format!(
+                            "WARN tail {}: persisted state belongs to {} — reading from byte 0",
+                            c.name,
+                            st.path.display()
+                        ));
+                        tails.remove(&c.name);
+                    } else {
+                        match crate::offsets::check(st) {
+                            crate::offsets::Resume::Ok => {
+                                if st.offset > 0 {
+                                    log(&format!(
+                                        "resuming tail {} at byte {} (head verified)",
+                                        c.name, st.offset
+                                    ));
+                                }
+                                tail.restore(st);
+                            }
+                            crate::offsets::Resume::Restart(reason) => {
+                                log(&format!(
+                                    "WARN tail {}: {reason} — reading from byte 0",
+                                    c.name
+                                ));
+                                tails.remove(&c.name);
+                            }
+                        }
+                    }
+                }
+                Box::new(tail) as Box<dyn Source>
             }
         })
         .collect()

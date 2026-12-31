@@ -14,6 +14,8 @@
 //! *inside* `measurement`, which is exactly how fleet-cell's `--tape` ingest
 //! keeps `tape.py` working byte-for-byte.
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fleet_cell::json::Value;
@@ -28,36 +30,65 @@ pub struct TapeLine {
     pub sha256: String,
 }
 
-/// An appendable tape, remembering its head so the loop can report it without
-/// re-reading the file every cycle.
+/// An appendable tape with a **cached head**: the chain walk a fresh append
+/// needs (`seq`, `prev_hash`) is remembered in memory, so an append costs one
+/// metadata call, one record hash, and one write — not a re-read of the file.
+///
+/// fleet-cell's own `append_record` re-walks the tape on every call (its
+/// line-number return wants a full count), so calling it per cycle makes
+/// appends O(file). This type composes the record from fleet-cell's public
+/// format primitives instead — `GENESIS`, `record_hash`, canonical JSON — so
+/// the bytes on disk are exactly what `append_record` would have written
+/// (pinned by a test), while the file is consulted fully only twice at most:
+/// once at `open` (recovery) and once per detected out-of-band change
+/// (resync). A same-size rewrite by another writer is not detectable here —
+/// that is what `tape-verify` after the run is for.
 #[derive(Clone, Debug)]
 pub struct Tape {
     path: PathBuf,
     head: Option<String>,
+    /// `seq` the next append will carry (= head record's seq + 1).
+    next_seq: u64,
     records: u64,
     appended: u64,
+    /// Tape bytes as last seen by this handle (the cheap staleness check).
+    file_len: u64,
 }
 
 impl Tape {
-    /// Open (or start) a tape, reading its current head.
+    /// Open (or start) a tape, reading its current head and length (the one
+    /// full-file recovery the cache is allowed).
     pub fn open(path: &Path) -> Result<Tape, String> {
         chain::ensure_parent(path)?;
         let last = chain::read_last(path)?;
-        let head = last
-            .as_ref()
-            .and_then(|v| v.get("sha256"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let mut head = None;
+        let mut next_seq = 0u64;
+        if let Some(v) = &last {
+            let seq = v
+                .get("seq")
+                .and_then(|x| x.as_u64())
+                .ok_or("last record missing numeric seq")?;
+            let sha = v
+                .get("sha256")
+                .and_then(|x| x.as_str())
+                .ok_or("last record missing sha256")?
+                .to_string();
+            next_seq = seq + 1;
+            head = Some(sha);
+        }
         let records = if path.exists() {
             chain::iter_records(path)?.len() as u64
         } else {
             0
         };
+        let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         Ok(Tape {
             path: path.to_path_buf(),
             head,
+            next_seq,
             records,
             appended: 0,
+            file_len,
         })
     }
 
@@ -85,20 +116,81 @@ impl Tape {
     /// wall-clock `ts` field (seconds, rendered by [`crate::source::now_ts_token`]
     /// so `tape.py`'s float repr parity holds).
     pub fn append(&mut self, ts_token: &str, measurement: &Value) -> Result<TapeLine, String> {
-        let (rec, _lineno) = chain::append_record(&self.path, ts_token.to_string(), measurement)?;
-        let seq = rec
-            .get("seq")
-            .and_then(|v| v.as_u64())
-            .ok_or("appended record lost seq")?;
-        let sha256 = rec
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .ok_or("appended record lost sha256")?
-            .to_string();
-        self.head = Some(sha256.clone());
+        let len_now = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if len_now != self.file_len {
+            self.resync(len_now)?;
+        }
+        let (seq, prev_hash) = match &self.head {
+            Some(h) => (self.next_seq, h.clone()),
+            None => (0u64, chain::GENESIS.to_string()),
+        };
+        // The exact field set and construction order of fleet-cell's
+        // append_record, from its public primitives: identical bytes.
+        let mut rec = Value::obj(vec![
+            ("seq", Value::Num(seq.to_string())),
+            ("ts", Value::Num(ts_token.to_string())),
+            ("measurement", measurement.clone()),
+            ("prev_hash", Value::Str(prev_hash)),
+            ("sha256", Value::Str(String::new())),
+        ]);
+        let h = chain::record_hash(&rec).ok_or("internal: hash fields missing")?;
+        if let Value::Obj(m) = &mut rec {
+            for (k, v) in m.iter_mut() {
+                if k == "sha256" {
+                    *v = Value::Str(h.clone());
+                }
+            }
+        }
+        let line = rec.canonical();
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        f.write_all(b"\n")
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.head = Some(h.clone());
+        self.next_seq = seq + 1;
         self.records = self.records.max(seq + 1);
+        self.file_len += line.len() as u64 + 1;
         self.appended += 1;
-        Ok(TapeLine { seq, sha256 })
+        Ok(TapeLine { seq, sha256: h })
+    }
+
+    /// Re-derive the head and count from disk after the file moved without
+    /// this handle (another writer appended, or the tape was truncated).
+    /// The one O(file) pass the cache cannot skip — kept rare by the
+    /// metadata check that triggers it.
+    fn resync(&mut self, len_now: u64) -> Result<(), String> {
+        let last = chain::read_last(&self.path)?;
+        match &last {
+            Some(v) => {
+                let seq = v
+                    .get("seq")
+                    .and_then(|x| x.as_u64())
+                    .ok_or("external writer: last record missing numeric seq")?;
+                let sha = v
+                    .get("sha256")
+                    .and_then(|x| x.as_str())
+                    .ok_or("external writer: last record missing sha256")?
+                    .to_string();
+                self.head = Some(sha);
+                self.next_seq = seq + 1;
+            }
+            None => {
+                self.head = None;
+                self.next_seq = 0;
+            }
+        }
+        self.records = if len_now == 0 {
+            0
+        } else {
+            chain::iter_records(&self.path)?.len() as u64
+        };
+        self.file_len = len_now;
+        Ok(())
     }
 }
 
@@ -201,6 +293,87 @@ mod tests {
         assert_eq!(l2.seq, 2);
         assert!(verify(&p).unwrap().verified);
         drop(fs::remove_file(&p));
+    }
+
+    #[test]
+    fn cached_appends_write_the_bytes_the_format_owner_writes() {
+        let a = tmp("parity-runtime.jsonl");
+        let b = tmp("parity-fleetcell.jsonl");
+        let meas = |i: u64| {
+            Value::obj(vec![
+                ("i", Value::num_u(i)),
+                ("s", Value::Str(format!("m{i}"))),
+            ])
+        };
+        let toks = ["1798684059.5", "1798684071.125", "1798684083.0"];
+        let mut t = Tape::open(&a).unwrap();
+        for (i, tok) in toks.iter().enumerate() {
+            t.append(tok, &meas(i as u64)).unwrap();
+        }
+        for (i, tok) in toks.iter().enumerate() {
+            chain::append_record(&b, tok.to_string(), &meas(i as u64)).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&a).unwrap(),
+            fs::read_to_string(&b).unwrap(),
+            "the cache must not drift the format even one byte"
+        );
+        assert!(verify(&a).unwrap().verified);
+        drop(fs::remove_file(&a));
+        drop(fs::remove_file(&b));
+    }
+
+    #[test]
+    fn an_out_of_band_writer_is_resynced_and_the_chain_holds() {
+        let p = tmp("resync.jsonl");
+        let mut t = Tape::open(&p).unwrap();
+        t.append("1.0", &meas("x")).unwrap();
+        // Someone else appends while this handle sleeps (a second daemon or a
+        // manual ingest): the metadata check must catch it before writing.
+        chain::append_record(&p, "2.0".to_string(), &meas("foreign")).unwrap();
+        let l = t.append("3.0", &meas("y")).unwrap();
+        assert_eq!(l.seq, 2, "the cached head must not stamp a forked seq");
+        let r = verify(&p).unwrap();
+        assert!(r.verified, "errors: {:?}", r.errors);
+        assert_eq!(r.records, 3);
+        assert_eq!(t.records(), 3);
+        // And a truncate-in-place resyncs to genesis, not a stale link.
+        fs::write(&p, "").unwrap();
+        let l0 = t.append("4.0", &meas("z")).unwrap();
+        assert_eq!(l0.seq, 0);
+        assert!(verify(&p).unwrap().verified);
+        drop(fs::remove_file(&p));
+    }
+
+    #[test]
+    fn append_cost_stays_flat_as_the_tape_grows() {
+        // The 0.1 cost model was O(file) per line (fleet-cell re-counted the
+        // whole tape each append). The cached head must make per-append cost
+        // independent of tape length; a ratio under 10 per append between a
+        // 10-line and a 1000-line run is the pinned bound (old code was ~90).
+        let run = |n: u64| -> std::time::Duration {
+            let p = tmp(&format!("flat-{n}.jsonl"));
+            let mut t = Tape::open(&p).unwrap();
+            let started = std::time::Instant::now();
+            for i in 0..n {
+                t.append("1798684059.5", &meas(&format!("record-{i}")))
+                    .unwrap();
+            }
+            let d = started.elapsed();
+            drop(fs::remove_file(&p));
+            d
+        };
+        // One warm-up pass so allocator/first-open noise does not skew small n.
+        let _ = run(4);
+        let small = run(10);
+        let big = run(1000);
+        let per_small = small.as_nanos() as f64 / 10.0;
+        let per_big = big.as_nanos() as f64 / 1000.0;
+        let ratio = per_big / per_small.max(1.0);
+        assert!(
+            ratio < 10.0,
+            "per-append cost grew {ratio:.1}x from 10 to 1000 records — the head cache regressed"
+        );
     }
 
     #[test]

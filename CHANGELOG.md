@@ -9,6 +9,66 @@ The three crates are versioned independently now. `perspect` and
 `perspect-runtime` carries its own `0.1.0` and is tagged `runtime-v0.1.0`, so
 shipping the daemon never forces a republish of the engine.
 
+## `perspect-runtime` 0.2.0 — 2026-12-30 — the restart-safe daemon
+
+Improvement release driven entirely by the runtime's first two live users
+that evening: the overnight fleet dashboard (node 3) and the spasim players
+demo (node 5). Every item below is a gap one of those lanes hit or wrote
+into its own "honest limits" — same experience-driven pattern as the
+engine's 0.2. The engine crates are untouched: `perspect` 0.2.0's
+tick/tap/digest/encode/field/grade/panel semantics stay frozen, the
+E6.0 acceptance stays bit-exact, and the runtime keeps its dependency
+floor (perspect ^0.2 + fleet-cell ^0.2, std only, no unsafe).
+
+- **Persisted tail offsets** (new `offsets` module). Each jsonl tail's
+  `(path, byte-offset, clock origin, counters, head-line sha256)` now lives
+  in `<tape>.offsets.json`, written atomically (`.part` + rename — the
+  renders' convention) whenever a tail moves. A restart adopts a position
+  only after the rotation checks pass: same path, the file has not shrunk
+  below the offset, and the file's first line still hashes to the recorded
+  head digest. Anything else logs a WARN and re-reads from genesis — a
+  re-read is recoverable, a mis-tail is not. What resumes: position, stream
+  clock, counters; the in-memory trend chains do not, so a field's first
+  post-restart sample carries no delta (the same no-direction convention as
+  a stream's very first sample). The dashboard's "a restart re-reads the
+  fleet-state tape from byte 0" limit is closed.
+- **STOP-file halting** (std-only). std cannot catch SIGINT/SIGTERM without
+  an external crate or `unsafe`; 0.2 chose neither and adopted the grid-poc
+  collector's proven convention instead: a `STOP` file next to the config
+  (relocatable with `stopfile = F`) ends the run at the next cycle boundary
+  or within one second inside the inter-cycle sleep. A STOP halt is a clean
+  exit: per-site counters, `RESULT` line, pidfile removed, tape verified.
+  The file is left in place — clearing it is the operator's call, exactly
+  like the collector. `check` reports a present STOP file.
+- **A second direction channel** (the players lane's `vy = 0 by law` gap).
+  Field specs gain an optional trailing path:
+  `field = LABEL:PATH:UNIT[:LOW:HIGH][:VY_PATH]`. When set, the field's
+  records carry `vy = Δlevel` of that second numeric stream, mapped through
+  the same unit and span as the first — the players law can now read
+  `field = s0:s0>x:raw:-4500:4500:s0>y` and the panels see north/south.
+  Absent, `vy = 0.0` exactly as in 0.1: existing configs are bit-identical.
+  Both adapters honour it; the tape carries the second channel's raw and
+  level beside the first.
+- **Inline comments in `runtime.conf`** (three config lines the players lane
+  had to pre-fix). A `#` outside double quotes starts a comment on any
+  line, values and section headers included (`node = 7 # HLC id`). A value
+  containing a literal `#` goes in double quotes — the only quoting the
+  grammar grows; keys are never quoted, `;` comments stay whole-line, and
+  an unterminated quote is an error with its line number, not a guess.
+- **O(1) tape appends** (0.1 paid fleet-cell's re-count-per-append: O(file)
+  per line). `tape::Tape` now composes each record against its cached head
+  from fleet-cell's public format primitives (`GENESIS`, `record_hash`,
+  canonical JSON) — the bytes are what `append_record` writes, pinned by a
+  parity test — and touches the file only at open, per-append via one
+  `metadata` call, and in a resync re-walk when an out-of-band writer is
+  spotted (seqs stay monotone, the chain keeps verifying). The jsonl
+  poll's full-file re-read went the same way: tails `seek` to their offset.
+- Version `0.1.1` → `0.2.0`, tag `runtime-v0.2.0` (per-crate versioning,
+  the 0.1.1 precedent: the engine and lab stay 0.2.0). README's
+  "Deliberate limits" updated: three items resolved, the rest kept honest.
+  125 tests workspace-wide (was 110), fmt/clippy/CI green.
+
+
 ## `perspect-runtime` 0.1.1 — 2026-12-30 — fleet-cell 0.2, CI green, positioning docs
 
 Patch release; no runtime behavior change.

@@ -41,6 +41,10 @@
 //!
 //! std only, no async runtime, no unsafe: a single-threaded poll loop is the
 //! correct v1 for a daemon that wakes every few seconds to read a snapshot.
+//! 0.2 keeps the daemon restartable: jsonl tails resume from a persisted,
+//! rotation-checked position ([`offsets`]), and a run halts cleanly on a STOP
+//! file next to the config — std has no signal handling, so the STOP
+//! convention is the family precedent (the grid-poc collector).
 //!
 //! # Configuration
 //!
@@ -89,6 +93,7 @@ pub mod boxstate;
 pub mod conf;
 pub mod fixtures;
 pub mod jsonl;
+pub mod offsets;
 pub mod run;
 pub mod scan;
 pub mod site;
@@ -129,7 +134,7 @@ pub struct Counters {
     pub no_data_skips: u64,
     /// Renders the legibility gate withheld (`gate = refuse`, decorative).
     pub gate_refusals: u64,
-    /// IO errors hit while writing frames or tape lines.
+    /// IO errors hit while writing frames, tape lines, or tail-offset state.
     pub errors: u64,
 }
 

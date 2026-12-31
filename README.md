@@ -40,11 +40,14 @@ instrument — three invariants:
   a `Digest::pull` materialises rides its battery report, and a site whose
   presence handle is closed materialises zero frames.
 
-The workspace now has a third crate: **`perspect-runtime` 0.1.0** is the daemon
+The workspace now has a third crate: **`perspect-runtime` 0.2.0** is the daemon
 that connects this engine to live ground-truth streams — it tails `box-state`
-and JSON-lines sources, appends united ticks to a hash-chained tape, and writes
-frames only for observers whose presence file is fresh. Versioned on its own
-(`runtime-v0.1.0`), so the engine stays at 0.2.0. See
+and JSON-lines sources (restart-safe: persisted tail offsets with rotation
+checks), appends united ticks to a hash-chained tape (O(1) cached-head
+appends), and writes frames only for observers whose presence file is fresh.
+A `touch STOP` halts a run cleanly — std signals need a dependency, so the
+family's STOP-file convention stands in. Versioned on its own
+(`runtime-v0.2.0`), so the engine stays at 0.2.0. See
 `crates/perspect-runtime/README.md`.
 
 Ground-truth streams are tapped on demand — the `TapShape` (window, stride,
@@ -224,10 +227,12 @@ crates/perspect-lab    the experiments — depends on spasim 0.5.0 (the E5 field
   probe      E5's ring, ported line-for-line + twin-rings, scatter, duel
   engine     the 0.2 engine demos on real fleet streams (digest/players/tick)
   main       the E6.x experiment subcommands
-crates/perspect-runtime the daemon (0.1.0, own version) — depends on perspect + fleet-cell
-  source     the Source trait, the one shared record mapping (level/slot/delta)
+crates/perspect-runtime the daemon (0.2.0, own version) — depends on perspect + fleet-cell
+  source     the Source trait, the one shared record mapping (level/slot/delta,
+             optional second channel -> vy)
   boxstate   box-state snapshot adapter, refusal backoff (never runs `energy`)
-  jsonl      jsonl tail adapter, byte-offset semantics
+  jsonl      jsonl tail adapter, persisted byte-offset semantics
+  offsets    <tape>.offsets.json: atomic tail positions + rotation checks
   conf       runtime.conf grammar, hand-parsed (no TOML), field specs
   tape       united ticks appended as tape.py-shaped records, via fleet-cell
   site       presence watch files, frames, renders.jsonl, the gate
@@ -314,9 +319,10 @@ Two clarifications the same scan surfaced:
 - [x] ASCII previews + contact sheets — the [unverified] judgement, made inspectable
 - [x] The engine (0.2): united tick, shaped taps, lazy digestion — T1–T4 pinned,
       lab demos on real fleet streams
-- [x] The daemon (perspect-runtime 0.1.0): ground-truth streams → hash-chained
+- [x] The daemon (perspect-runtime 0.2.0): ground-truth streams → hash-chained
       tick tape → shaped taps → present observers only, with a live `box-state`
-      adapter and a real demo run
+      adapter, two real overnight production runs, restart-safe tails and a
+      clean STOP-file halt
 - [ ] A battlefield probe (phasors, damage, planetary economy) — real stress for the sampler
 - [ ] Grading wire encodings (csfl-sync recipes, plato-tile-encoder tiles) — the same battery, byte budgets instead of pixel budgets
 - [ ] A `lens` mode: search the encoding gene family for the max-legible encoding under a given budget

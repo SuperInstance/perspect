@@ -17,14 +17,17 @@ use std::process::ExitCode;
 use perspect_runtime::run::{self, Options};
 use perspect_runtime::{tape, NAME, VERSION};
 
-const USAGE: &str = r#"perspect-runtime 0.1.1 — the perspect engine, connected to ground truth
+fn usage() -> String {
+    format!(
+        r#"{NAME} {VERSION} — the perspect engine, connected to ground truth
 
 usage:
   perspect-runtime run   --config runtime.conf [--cycles N] [--once] [--interval S]
                          poll the configured streams, append united ticks to the
                          tape, and render frames for present observers.
-                         --cycles 0 (the default) runs until stopped.
-
+                         --cycles 0 (the default) runs until the STOP file next
+                         to the config appears (touch it, then remove it to run
+                         again) — std has no signal handler.
   perspect-runtime check --config runtime.conf [--no-probe]
                          validate the config and print the plan: sources, field
                          mappings, tap shapes, presence state of every site.
@@ -36,9 +39,14 @@ usage:
 
   perspect-runtime --version | --help
 
+                         jsonl streams resume from persisted offsets
+                         (<tape>.offsets.json).
+
 exit codes: 0 ok, 1 findings (tape does not verify), 2 usage/IO error,
             3 every poll refused, nothing observed (thermal guard).
-"#;
+"#,
+    )
+}
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
@@ -49,7 +57,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "--help" | "-h" | "help" | "" => {
-            print!("{USAGE}");
+            print!("{}", usage());
             if cmd.is_empty() {
                 ExitCode::from(2)
             } else {
@@ -72,7 +80,7 @@ fn main() -> ExitCode {
         },
         "tape-verify" => tape_verify_cmd(&argv[2..]),
         other => {
-            eprintln!("{NAME}: unknown command `{other}`\n\n{USAGE}");
+            eprintln!("{NAME}: unknown command `{other}`\n\n{}", usage());
             ExitCode::from(2)
         }
     }
@@ -109,7 +117,7 @@ fn need_config(args: &[String], allowed: &[&str]) -> Result<Common, String> {
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
-    let p = path.ok_or(format!("--config is required\n\n{USAGE}"))?;
+    let p = path.ok_or(format!("--config is required\n\n{}", usage()))?;
     Ok(Common {
         conf_path: PathBuf::from(p),
     })

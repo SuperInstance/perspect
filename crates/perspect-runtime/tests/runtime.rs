@@ -619,7 +619,7 @@ fn renders_happen_for_present_observers_and_nowhere_else() {
     );
     let latest = fs::read_to_string(dir.join("out/dashboard/latest.txt")).unwrap();
     assert!(
-        latest.contains("perspect-runtime 0.1.1"),
+        latest.contains("perspect-runtime 0.2.0"),
         "provenance header: {latest}"
     );
     assert!(latest.contains("site dashboard"));
@@ -783,7 +783,7 @@ fn the_cli_reports_a_plan_runs_once_and_verifies_its_own_tape() {
     assert!(v.status.success());
     assert_eq!(
         String::from_utf8_lossy(&v.stdout).trim(),
-        "perspect-runtime 0.1.1"
+        "perspect-runtime 0.2.0"
     );
 
     let c = cli()
@@ -952,6 +952,242 @@ fn the_shipped_example_runs_in_a_sandbox_copy() {
     assert!(!dir.join("out/refuser").exists());
     assert!(dir.join("out/dashboard/latest.txt").exists());
     assert!(dir.join("out/thermostat/latest.txt").exists());
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn tail_offsets_survive_restart_and_only_new_lines_are_read() {
+    // The dashboard's pain, answered: a restart continues each jsonl tail
+    // from the persisted offset; a replaced or shrunk file restarts safely
+    // from genesis with a WARN — never a mis-tail.
+    let dir = workdir("tails");
+    let stream = dir.join("stream.jsonl");
+    let lines: Vec<&str> = BOX_STATE_JSONL
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    write(&stream, format!("{}\n", lines[0]).as_bytes());
+    let sources = format!(
+        "[source.stream]\nkind = jsonl\npath = {}\nts_key = unix_ts\ninterval_s = 0\nfield = watts:rails_uw>VDD_GPU:uw2w:0:40",
+        stream.display()
+    );
+    let sites = site_text("dashboard", "stream", "hatch2x2", "e5", None, "stamp");
+    let conf = conf_text(&dir, &sources, &sites);
+
+    // Run 1: one line at genesis, tape starts.
+    let (r1, _log1) = run_logged(&dir, &conf, 2);
+    assert_eq!(r1.counters.records, 1, "one accepted line");
+    let off_path = PathBuf::from(format!("{}.offsets.json", r1.tape.display()));
+    assert!(off_path.exists(), "the state file lives next to the tape");
+    let state = fs::read_to_string(&off_path).unwrap();
+    assert!(state.contains("perspect-runtime/offsets/v1"), "{state}");
+
+    // Run 2: two new lines, process restarted: ONLY the new lines are tapped.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&stream)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(format!("{}\n{}\n", lines[1], lines[2]).as_bytes())
+        })
+        .unwrap();
+    let (r2, log2) = run_logged(&dir, &conf, 1);
+    assert!(
+        log2.iter()
+            .any(|l| l.contains("resuming tail stream at byte")),
+        "{log2:?}"
+    );
+    assert_eq!(
+        r2.counters.records, 2,
+        "the already-read line was NOT re-tapped"
+    );
+    assert_eq!(r2.tape_records, 3, "the tape continues across restarts");
+
+    // Run 3: a larger file with a DIFFERENT first line (rotation): restart
+    // from genesis with a WARN, re-reading honestly rather than mis-tailing.
+    fs::write(&stream, format!("{}\n", lines[3..9].join("\n")).as_bytes()).unwrap();
+    let (r3, log3) = run_logged(&dir, &conf, 1);
+    assert!(
+        log3.iter()
+            .any(|l| l.contains("WARN tail stream") && l.contains("first line changed")),
+        "{log3:?}"
+    );
+    assert_eq!(
+        r3.counters.records, 6,
+        "the replacement stream reads from byte 0"
+    );
+
+    // Run 4: the file shrank below the persisted offset: same safety.
+    fs::write(&stream, format!("{}\n", lines[0]).as_bytes()).unwrap();
+    let (r4, log4) = run_logged(&dir, &conf, 1);
+    assert!(
+        log4.iter()
+            .any(|l| l.contains("WARN tail stream") && l.contains("shrank")),
+        "{log4:?}"
+    );
+    assert_eq!(r4.counters.records, 1);
+
+    // Every run appended to one chain that still verifies.
+    let v = tape::verify(&r4.tape).expect("verifiable");
+    assert!(v.verified, "errors: {:?}", v.errors);
+    assert_eq!(v.records as u64, 2 + 1 + 1 + 1);
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn a_stop_file_halts_the_daemon_cleanly_and_removes_the_pidfile() {
+    // std cannot catch SIGINT/SIGTERM without a dependency or unsafe, so the
+    // halting convention is the grid-poc collector's: an existing STOP file
+    // next to the config ends the run at the next cycle boundary, cleanly.
+    let dir = workdir("stopfile");
+    let stream = stream_in(&dir);
+    let sources = format!(
+        "[source.stream]\nkind = jsonl\npath = {}\nts_key = unix_ts\ninterval_s = 1\nfield = watts:rails_uw>VDD_GPU:uw2w:0:40",
+        stream.display()
+    );
+    let sites = site_text("dash", "stream", "hatch2x2", "e5", None, "stamp");
+    let pid = dir.join("daemon.pid");
+    let conf = format!(
+        "[runtime]\nnode = 42\ninterval_s = 1\nretention = 200\ntape = {}\nout = {}\npidfile = {}\n\n{}\n\n{}\n",
+        dir.join("tape/runtime.jsonl").display(),
+        dir.join("out").display(),
+        pid.display(),
+        sources,
+        sites
+    );
+    let path = write_conf(&dir, &conf);
+    let loaded = Conf::load(&path).expect("conf loads");
+    assert_eq!(
+        loaded.runtime.stopfile,
+        Some(dir.join("STOP")),
+        "STOP defaults to the config's directory"
+    );
+    let opts = Options {
+        cycles: 0,
+        interval_s: 1,
+        probe_sources: false,
+    };
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = std::sync::Arc::clone(&log);
+    let h = std::thread::spawn(move || {
+        run::run(&loaded, &opts, &mut |l| {
+            sink.lock().unwrap().push(l.to_string())
+        })
+    });
+    // Let cycle 0 commit its tick before asking for the halt: the STOP file
+    // can only ever end the run at a boundary, never tear a cycle apart.
+    let mut reached = false;
+    for _ in 0..800 {
+        if log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("cycle 0: tick"))
+        {
+            reached = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(reached, "daemon reached cycle 0");
+    write(&dir.join("STOP"), b"please stop\n");
+    let report = h.join().expect("thread").expect("clean exit 0 path");
+    let log = log.lock().unwrap();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("STOP file") && l.contains("halting")),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l.contains("halted on the STOP file")));
+    assert!(report.counters.cycles >= 1, "cycle 0 completed");
+    assert!(
+        !pid.exists(),
+        "a STOP halt removes the pidfile like a clean exit"
+    );
+    assert!(
+        dir.join("STOP").exists(),
+        "STOP is the operator's file; the daemon leaves it"
+    );
+    let v = tape::verify(&report.tape).expect("verifiable");
+    assert!(
+        v.verified,
+        "the tape of a halted run verifies: {:?}",
+        v.errors
+    );
+    assert_eq!(v.records as u64, report.counters.ticks);
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn a_second_channel_moves_vy_and_the_tapped_field_labels_with_it() {
+    // The spasim gap: the stream carried sN>y/sN>vy but the mapping had no
+    // config path for a second direction channel. Now a field may declare
+    // one; absent, vy stays 0.0 and every 0.1 run is bit-identical.
+    let dir = workdir("vychannel");
+    let stream = dir.join("two.jsonl");
+    let mut text = String::new();
+    for k in 0..8u64 {
+        text.push_str(&format!(
+            "{{\"unix_ts\":{},\"px\":{},\"py\":{}}}\n",
+            1000 + 10 * k,
+            k * 100,
+            k * 60
+        ));
+    }
+    write(&stream, text.as_bytes());
+    let base = JsonlConf {
+        name: "ship".into(),
+        path: stream.clone(),
+        interval_s: Some(0),
+        ts_key: "unix_ts".into(),
+        fields: vec![field_spec("ship:px:raw:0:800").unwrap()],
+    };
+    let mut two = JsonlConf {
+        fields: vec![field_spec("ship:px:raw:0:800:py").unwrap()],
+        ..base.clone()
+    };
+    two.fields[0].vy_path = Some("py".to_string()); // also proves the setter path
+    let mut plain = JsonlTail::new(&base, 0);
+    let mut both = JsonlTail::new(&two, 0);
+    let (recs1, _) = plain.read_chunk(&text);
+    let (recs2, _) = both.read_chunk(&text);
+    assert_eq!(recs1.len(), 8);
+    assert!(
+        recs1.iter().all(|r| r.vy == 0.0),
+        "no second channel: the 0.1 law unchanged"
+    );
+    assert!(
+        recs2[1..].iter().all(|r| r.vy > 0.0),
+        "rising py feeds positive vy"
+    );
+    // 60 of the shared 0..800 span -> level delta 0.075, quantised from.
+    assert!((recs2[1].vy - 0.075).abs() < 1e-9, "vy = {:?}", recs2[1].vy);
+    // Feed both through the frozen engine tap: the direction labels differ.
+    let grid = perspect::panel::CellGrid {
+        cols: 8,
+        rows: 4,
+        cell_w: 2,
+        cell_h: 2,
+    };
+    let shape = perspect::tap::TapShape::new(100, 10, perspect::tap::Reduction::Mean);
+    let f1 = perspect::tap::tap(&recs1, &shape, &grid);
+    let f2 = perspect::tap::tap(&recs2, &shape, &grid);
+    assert_ne!(
+        f1.labels.dir, f2.labels.dir,
+        "the second channel must move the panel's reads"
+    );
+    // With vy = 0 every cell is pure east; with the second channel some cell
+    // leaves that class (a north-east read the vy = 0 law can never make).
+    assert!(
+        f1.labels.dir.windows(2).all(|w| w[0] == w[1]),
+        "single channel is one direction everywhere: {:?}",
+        f1.labels.dir
+    );
+    assert!(
+        f2.labels.dir.iter().any(|d| *d != f1.labels.dir[0]),
+        "two channels are not: {:?}",
+        f2.labels.dir
+    );
     drop(fs::remove_dir_all(&dir));
 }
 

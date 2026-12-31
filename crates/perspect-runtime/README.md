@@ -37,13 +37,25 @@ Zero async, zero threads beyond the poll loop, std only for everything except
   * `jsonl` tails a JSON-lines file from a byte offset: complete lines only, so
     a half-written line waits; `#` comments and blanks are skipped and counted;
     a shrunken file restarts from genesis and says so; a line that carries none
-    of the configured fields is counted `malformed`, never fatal.
+    of the configured fields is counted `malformed`, never fatal. Only the
+    unread region is read (a `seek`, not a full re-read), and the position is
+    **persisted** next to the tape (`<tape>.offsets.json`, atomic writes):
+    a restart resumes each tail from its saved offset — but only after the
+    rotation checks pass (file not shrunk, first line re-hashes to the
+    recorded head digest); a replaced or truncated file logs a WARN and
+    restarts from genesis. A re-read is recoverable; a mis-tail is not.
 * **One mapping, both adapters** (`[design]`). For a field with a declared
   span `LOW:HIGH`: `x = (display - low)/(high - low)` clamped to `[0,1]`,
-  `y = the field's slot` in `field =` order, `vx = Δlevel`, `vy = 0`,
-  `t = whole seconds since that stream's first accepted sample`. So on a panel
-  the **column is the level**, the **row is the field**, and **E/W is the
-  trend**. Raw values ride on every tape line, so a re-tap with other spans is
+  `y = the field's slot` in `field =` order, `vx = Δlevel`,
+  `t = whole seconds since that stream's first accepted sample`, and
+  `vy = 0` — unless the field declares a second numeric path
+  (`field = LABEL:PATH:UNIT[:LOW:HIGH][:VY_PATH]`), in which case
+  `vy = Δlevel(VY_PATH)` on the same unit and span. So on a panel the
+  **column is the level**, the **row is the field**, **E/W is the first
+  channel's trend**, and a declared second channel adds the north/south
+  half (the players demo's `vy = 0 by law` gap, closed at config level in
+  0.2; absent, the 0.1 mapping is bit-identical). Raw values ride on every
+  tape line — second channel included — so a re-tap with other spans is
   possible from the tape alone.
 * **The tape is the tick store.** Each poll cycle commits one
   `perspect::tick::Tick` per source, united with `tick::unite` (HLC order, no
@@ -107,6 +119,9 @@ retention = 256              # records kept per source for the taps
 tape = tape/runtime.jsonl    # tape.py-shaped chain (relative to this file)
 out = out                    # out/<site>/latest.txt, out/<site>/renders.jsonl
 pidfile = runtime.pid        # written on start, removed on clean exit
+stopfile = STOP              # optional; default: STOP next to this file.
+                             # touch it and the run halts cleanly (std has
+                             # no signals); remove it to run again
 
 [source.thor]
 kind = boxstate
@@ -123,6 +138,7 @@ kind = jsonl
 path = stream.jsonl
 ts_key = unix_ts             # empty = order by accepted-line index
 field = watts:rails_uw>VDD_GPU:uw2w:0:40
+field = ship:s0>x:raw:-4500:4500:s0>y  # trailing path feeds vy (0.2)
 
 [site.dashboard]
 source = thor,stream
@@ -200,8 +216,9 @@ crates/perspect-runtime
   src/scan.rs      the tiny JSON scanner (not a parser — the family rule)
   src/source.rs    the Source trait and the shared record mapping
   src/boxstate.rs  box-state snapshot adapter, refusal backoff
-  src/jsonl.rs     jsonl tail adapter, offset semantics
-  src/tape.rs      tape appends + chain verify, via fleet-cell
+  src/jsonl.rs     jsonl tail adapter, persisted-offset semantics
+  src/offsets.rs   <tape>.offsets.json: atomic tail positions + rotation checks
+  src/tape.rs      cached-head (O(1)) tape appends + chain verify, via fleet-cell
   src/site.rs      presence watch files, frames, renders.jsonl, the gate
   src/run.rs       the loop and the `check` plan
   src/main.rs      the CLI
@@ -210,25 +227,54 @@ crates/perspect-runtime
   tests/runtime.rs integration: tails, chain, presence, gate, CLI exit codes
 ```
 
-## Deliberate limits of 0.1
+## Deliberate limits of 0.2
 
 * **No async, no threads.** A daemon that wakes every few seconds to read a
   snapshot does not need an executor; `perspect` 0.2's own rule was no async
   runtime, and a single-threaded loop keeps the tape writer's ordering trivial.
 * **Presence is a watch file**, not a socket or a pid table — the design's
   explicit-handle rule, and it works across users and machines as long as the
-  file is on a shared path.
+  file is on a shared path. Watch files age: a long unattended run needs a
+  `presence_max_age_s` that outlasts it (or a keeper touching them).
 * **`retention` bounds the tap window**, so `window`/`stride` beyond it see
   everything there is. Memory is `sources x retention` records.
-* **A tape append re-reads the tape's last line** (fleet-cell's
-  `read_last` + a line count), so appends are O(file) per line. For a daemon
-  writing every few seconds that is invisible; for millions of lines, batch.
-* **No signal handler**: bounded runs by `--cycles`, and an unbounded run stops
-  on `SIGINT`/`SIGTERM` with its pidfile left behind (which `check` shows).
+* **Halting is the STOP file, not a signal.** std cannot catch SIGINT/SIGTERM
+  without an external crate or `unsafe` — both refused — so 0.2 took the
+  grid-poc collector's convention: `touch STOP` next to the config halts the
+  run cleanly (pidfile removed, tape verified) at the next cycle boundary or
+  within a second inside the sleep. A plain `kill` still ends the process the
+  OS way — mid-write at worst, pidfile left behind — which `check` shows.
+  True signal handling stays a dependency decision.
+* **Restarts resume tails, not trend chains.** Persisted positions restore
+  offset, clock origin and counters; the per-field previous level lives in
+  memory, so a field's first post-restart sample carries no delta — the same
+  no-direction convention as any stream's first sample ever.
+* **The cached tape head trusts length, not content.** Out-of-band appends
+  and truncations are caught by a per-append size check and resynced;
+  a same-size rewrite by another writer is only caught by the chain walk —
+  which is exactly why every run ends with `tape-verify` and a failure exit.
 * **One JSON scanner**, schema-targeted, exactly as `perspect-lab` reads
   `box-state/v1`. It will misread a document that quotes a key name inside a
   string value, and it does not interpret `\` escapes. Both are stated in
   `scan.rs` rather than papered over.
+
+## Resolved in 0.2 (from live use the same night 0.1 shipped)
+
+* **Tail offsets are persisted** (`<tape>.offsets.json`, atomic, with
+  shrink/head-hash rotation checks): the dashboard's and players demo's
+  "a restart re-reads the stream from byte 0" is closed; polls read only the
+  unread region now (seek), so idle-file cost is O(1) per cycle.
+* **Clean halts exist**: the STOP file above — pidfile removed, counters and
+  `RESULT` logged, tape verified — replacing "bounded runs only, kill leaves
+  a stale pidfile".
+* **Tape appends are O(1)** via the cached head composed from fleet-cell's
+  public format primitives (byte-parity pinned by test, out-of-band resync
+  included): no more `read_last` + full line count per append.
+* **`vy = 0 by law` has a config path**: the `[:VY_PATH]` second direction
+  channel above, so the players' north/south truth reaches panels.
+* **`runtime.conf` takes inline comments** (`value # note`, headers too,
+  quoted values for literal `#`): the players lane's three pre-fixed lines
+  would have worked as written.
 
 ## Lineage
 
