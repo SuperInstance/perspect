@@ -1,8 +1,49 @@
 # Changelog
 
-All notable changes to `perspect` and `perspect-lab`. Dates are the
-fleet's. This project keeps additive releases: the published numbers are
-acceptance tests and never move.
+All notable changes to the workspace: `perspect`, `perspect-lab`, and (from
+here on) `perspect-runtime`. Dates are the fleet's. This project keeps
+additive releases: the published numbers are acceptance tests and never move.
+
+The three crates are versioned independently now. `perspect` and
+`perspect-lab` move together on the workspace version (`0.2.0`, tag `v0.2.0`);
+`perspect-runtime` carries its own `0.1.0` and is tagged `runtime-v0.1.0`, so
+shipping the daemon never forces a republish of the engine.
+
+## `perspect-runtime` 0.1.0 — 2026-12-30 — the daemon
+
+The runtime item of `perspect-engine-design.md` §6 and the
+"connected to ground-truth streams" box of §3, as a workspace sibling crate.
+Std only apart from `perspect` 0.2 and `fleet-cell` 0.1.1 (the tape format
+owner); no async runtime, no unsafe, `forbid(unsafe_code)` like the engine.
+31 tests (15 unit, 14 integration, 2 doctests), zero warnings, clippy clean.
+
+- **Adapters** — `Source::poll` -> `TimestampedRecord`s: `boxstate` runs the
+  fleet's own `box-state json` on an interval (never `energy`: that is a burn),
+  maps watts/temp/freq by one documented rule, and treats a nonzero exit —
+  including the thermal guard's 3 — as a recorded refusal plus a doubling
+  backoff capped by `backoff_cap_s`; `jsonl` tails a file by byte offset
+  (complete lines only, `#` comments counted, restart-on-shrink declared).
+- **The tick loop** — one `Tick` per source per cycle, the daemon's own HLC
+  line kept strictly monotone by `HlcStamp::merge`, `tick::unite` for the
+  united order, `united_digest` on every line, each tick appended as one
+  `tape.py`-shaped record (sha256 + `prev_hash` chain) written and verified
+  through `fleet-cell`, with all new fields inside `measurement`.
+- **Sites** — `TapShape` + encoding + layout registered per site; presence is
+  a watch file with an mtime freshness window; present sites get
+  `out/<site>/latest.txt` (frames, always graded) and a canonical-JSON line in
+  `out/<site>/renders.jsonl`; absent sites get nothing at all — no directory,
+  no bytes, one counter. A decorative verdict is stamped or refused per site
+  (`gate = stamp|refuse`). An unchanged datum never re-renders.
+- **CLI** — `run --config F [--cycles N|--once] [--interval S]`,
+  `check --config F [--no-probe]`, `tape-verify F`, `--version`; exit codes
+  0/1/2/3 per family convention; `RESULT` lines for cycles, polls, records,
+  ticks, renders, skips and the tape head.
+- **Config** — hand-parsed line-based `runtime.conf` (`[runtime]`,
+  `[source.NAME]`, `[site.NAME]`), no TOML dependency; relative paths resolve
+  against the file; every unknown key, bad enum, bad span, dangling source
+  reference and encoding/layout cell mismatch is reported with its line number
+  rather than guessed. `example/` ships a runnable demo on 13 real
+  `box-state/v1` Thor snapshots.
 
 ## 0.2.0 — 2026-12-30 — the engine
 
