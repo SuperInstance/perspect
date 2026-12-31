@@ -8,7 +8,8 @@
 //! ```
 //!
 //! Exit codes: `0` ok, `1` findings (a tape that does not verify), `2` usage or
-//! IO error, `3` every source refused (the box-state thermal-guard case).
+//! IO error, `3` every poll refused — nothing was observed (the box-state
+//! thermal-guard case: refusals are still committed to the tape).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,7 +37,7 @@ usage:
   perspect-runtime --version | --help
 
 exit codes: 0 ok, 1 findings (tape does not verify), 2 usage/IO error,
-            3 every source refused the run (thermal guard).
+            3 every poll refused, nothing observed (thermal guard).
 "#;
 
 fn main() -> ExitCode {
@@ -161,7 +162,7 @@ fn run_cmd(args: &[String]) -> Result<ExitCode, String> {
     // still committed as ticks (absence is witnessed, not hidden), so the test
     // is on what the streams produced, not on whether the tape grew.
     if report.counters.polls_ok == 0 && report.counters.polls_refused > 0 {
-        eprintln!("{NAME}: every source refused the run (no ticks committed)");
+        eprintln!("{NAME}: every poll refused — refusals committed, no records observed");
         return Ok(ExitCode::from(3));
     }
     if !v.verified {
