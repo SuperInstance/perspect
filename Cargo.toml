@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/perspect", "crates/perspect-lab"]
+members = ["crates/perspect", "crates/perspect-lab", "crates/perspect-runtime"]
 
 [workspace.package]
 version = "0.2.0"
