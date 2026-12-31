@@ -25,6 +25,57 @@ That is the geometry law, measured: noise tolerance is bought with pixels,
 and the accuracy you buy follows the alphabet's minimum Hamming distance —
 2, 4, 5 across the three rows.
 
+## The engine (0.2)
+
+0.1 measured a perspective once, offline. 0.2 is the runtime around the
+instrument — three invariants:
+
+- **Viewpoint-free kernel (I1).** A `Tick` carries world state and its
+  digest only — no cameras, no traces, no per-observer state. A server that
+  never computes a viewpoint can neither leak one nor pay per observer.
+- **United tick (I2).** One hash-chained HLC sequence for all observers;
+  `tick::unite` orders skew without correcting it (experiment #8's −474.7 d
+  factory epoch is legal input) and `united_digest` is arrival-free.
+- **Legibility gate (I3).** No perspective renders unmeasured: every frame
+  a `Digest::pull` materialises rides its battery report, and a site whose
+  presence handle is closed materialises zero frames.
+
+Ground-truth streams are tapped on demand — the `TapShape` (window, stride,
+reduction, domain, fidelity) determines the presentation of the flow.
+Renders are last-mile, and only for observers that are there:
+
+```rust
+use perspect::digest::{Digest, EncodingId, Perspective, Render, SiteId};
+use perspect::panel::Layout;
+use perspect::tap::{Reduction, TapShape, TimestampedRecord};
+use std::sync::{atomic::AtomicBool, Arc};
+
+let records: Vec<TimestampedRecord> = your_ground_truth_stream();
+let mut digest = Digest::new();
+let datum = digest.ingest_records(&records);   // ONE address (sha256), once
+
+digest.register(SiteId(1), Perspective::new(    // human dashboard: smooth read
+    TapShape::new(150, 30, Reduction::Mean),
+    EncodingId::Hatch2x2, Layout::e5()), Arc::new(AtomicBool::new(true)));
+digest.register(SiteId(2), Perspective::new(    // watcher: event-shaped
+    TapShape::new(1, 1, Reduction::Last),
+    EncodingId::Hatch2x2, Layout::e5()), Arc::new(AtomicBool::new(true)));
+digest.register(SiteId(3), Perspective::new(    // auditor: not there tonight
+    TapShape::new(360, 120, Reduction::Quartile),
+    EncodingId::Glyph3x5, Layout::glyph3x5()), Arc::new(AtomicBool::new(false)));
+
+assert!(matches!(digest.pull(datum, SiteId(3)),
+    Some(Render::NotPresent { .. })));          // zero frames, zero battery work
+if let Some(Render::View { frames, report, .. }) = digest.pull(datum, SiteId(1)) {
+    println!("{} frames — {} (acc {:.3})",
+             frames.len(), report.verdict, report.accuracy_own); // the gate rides along
+}
+```
+
+The lab makes it visible on real data — `perspect-lab digest`, `players`,
+`tick` print per-site verdicts, the absent site's zero-frames counter, and
+the geometry price list, measured (`crates/perspect-lab/src/engine.rs`).
+
 ## Who this is for
 
 **Agent developers** — anyone choosing an observation function for partial
@@ -51,12 +102,16 @@ an index* — and a perspective worth holding is one measured to be legible.
 The library has no dependencies; the lab drives the real `spasim` universe.
 
 ```console
-$ cargo test                                   # 54 tests, E5 acceptance included
+$ cargo test                                   # 78 tests, E5 acceptance + engine T1–T4 included
 $ cargo run --release -p perspect-lab -- e5     # the E5 reproduction
 $ cargo run --release -p perspect-lab -- noise-sweep
 $ cargo run --release -p perspect-lab -- fields
 $ cargo run --release -p perspect-lab -- geometry
 $ cargo run --release -p perspect-lab -- sheet # out/contact-sheet.ppm
+$ cargo run --release -p perspect-lab -- digest   # engine demo: one real fleet stream,
+$                                                 # 3 perspectives, 1 absent observer
+$ cargo run --release -p perspect-lab -- players  # engine demo: one tick, three geometries
+$ cargo run --release -p perspect-lab -- tick     # engine demo: exp #8 clocks, united live
 $ python3 tools/gen_results.py                  # regenerates RESULTS-E6.md
 ```
 
@@ -150,8 +205,12 @@ crates/perspect        the library — zero dependencies, no unsafe
   reader     the nearest-centroid classifier under test
   grade      the battery: Report, Verdict, evaluate, sweeps
   sheet      PPM contact sheets + ASCII panels + arrow grids
+  tick       the united tick: HlcStamp, unite, united_digest (0.2, [design])
+  tap        shaped taps: TimestampedRecord x TapShape -> Field (0.2, [design])
+  digest     digestion table: addresses, perspectives, lazy gated renders (0.2, [design])
 crates/perspect-lab    the experiments — depends on spasim 0.5.0 (the E5 field source)
   probe      E5's ring, ported line-for-line + twin-rings, scatter, duel
+  engine     the 0.2 engine demos on real fleet streams (digest/players/tick)
   main       the E6.x experiment subcommands
 tools/gen_results.py   regenerates RESULTS-E6.md from the pinned runs
 tests/e5_acceptance.rs  the E5 numbers as permanent tests
@@ -178,6 +237,8 @@ table in `RESULTS-E6.md` is regenerable from pinned seeds.
 - [x] Noise sweep, field family, geometry law — E5's four caveats, answered
 - [x] Magnitude channel graded (threshold's hidden 0.997)
 - [x] ASCII previews + contact sheets — the [unverified] judgement, made inspectable
+- [x] The engine (0.2): united tick, shaped taps, lazy digestion — T1–T4 pinned,
+      lab demos on real fleet streams
 - [ ] A battlefield probe (phasors, damage, planetary economy) — real stress for the sampler
 - [ ] Grading wire encodings (csfl-sync recipes, plato-tile-encoder tiles) — the same battery, byte budgets instead of pixel budgets
 - [ ] A `lens` mode: search the encoding gene family for the max-legible encoding under a given budget
