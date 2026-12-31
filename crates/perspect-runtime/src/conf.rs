@@ -505,8 +505,8 @@ impl Conf {
         };
         self.runtime.tape = join(&self.runtime.tape);
         self.runtime.out = join(&self.runtime.out);
-        self.runtime.pidfile = self.runtime.pidfile.as_ref().map(&join);
-        self.runtime.stopfile = self.runtime.stopfile.as_ref().map(&join);
+        self.runtime.pidfile = self.runtime.pidfile.as_ref().map(join);
+        self.runtime.stopfile = self.runtime.stopfile.as_ref().map(join);
         for s in &mut self.sources {
             match s {
                 // A bare program name (no '/') is a PATH lookup, not a file
@@ -520,7 +520,7 @@ impl Conf {
             }
         }
         for site in &mut self.sites {
-            site.presence = site.presence.as_ref().map(&join);
+            site.presence = site.presence.as_ref().map(join);
         }
     }
 
