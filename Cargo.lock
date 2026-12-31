@@ -14,7 +14,7 @@ version = "0.3.0"
 
 [[package]]
 name = "perspect-lab"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "perspect",
  "spasim",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "perspect-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fleet-cell",
  "perspect",

@@ -32,7 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_cell::json::Value;
 use perspect::digest::{Address, Digest, Perspective, Render, SiteId};
-use perspect::grade::Verdict;
+use perspect::grade::{FrameRisk, FrameState, Verdict};
 use perspect::rng::fnv1a64_words;
 use perspect::sheet::ascii_panel;
 use perspect::tap::Reduction;
@@ -53,6 +53,54 @@ pub struct RenderContext {
     pub node: u64,
 }
 
+/// The 0.3 per-frame risk pass, flattened to plain values so the verdict
+/// surfaces (renders.jsonl, latest.txt) can print it without carrying the
+/// engine type. Present only when the site sets `risk_fields = on` — the
+/// 0.2 render surfaces stay byte-identical with the flag off, because the
+/// dashboard's legible/DECORATIVE/refused vocabulary is load-bearing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RiskInfo {
+    /// Mean over confusion rows of (own-class minus best-wrong-class):
+    /// the channel's discrimination margin.
+    pub margin_fraction: f64,
+    /// Fraction of cells carrying the explicit absent symbol (support 0).
+    pub absent_fraction: f64,
+    /// Oldest freshest record among measured cells, stream ticks; `None`
+    /// when the field carries no time channel or every cell is absent.
+    pub max_staleness: Option<u64>,
+    /// Smallest per-cell support (the e-value sample-size floor).
+    pub min_support: u32,
+    /// Fraction of cells where the stride folded two or more records into
+    /// one vector (sub-stride phase collapse, E1/A5).
+    pub alias_fold_fraction: f64,
+    /// The engine's alias caution (fold measured, or stride can fold).
+    pub warn_aliasing: bool,
+    /// `absent` / `sparse` / `dense` — the coarse measurement state.
+    pub frame_state: &'static str,
+    /// True when the verdict cannot be read as a measurement of this
+    /// frame at all (support 0 everywhere — the heartbeat-goes-quiet case).
+    pub silent: bool,
+}
+
+impl From<FrameRisk> for RiskInfo {
+    fn from(r: FrameRisk) -> Self {
+        RiskInfo {
+            margin_fraction: r.margin_fraction,
+            absent_fraction: r.absent_fraction,
+            max_staleness: r.max_staleness,
+            min_support: r.min_support,
+            alias_fold_fraction: r.alias_fold_fraction,
+            warn_aliasing: r.warn_aliasing,
+            frame_state: match r.frame_state() {
+                FrameState::Absent => "absent",
+                FrameState::Sparse => "sparse",
+                FrameState::Dense => "dense",
+            },
+            silent: r.silent(),
+        }
+    }
+}
+
 /// The measured facts about one materialised render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderInfo {
@@ -70,6 +118,9 @@ pub struct RenderInfo {
     pub frames: usize,
     /// FNV-1a over the render bits — what was actually materialised.
     pub frame_digest: String,
+    /// 0.3: the per-frame risk pass, when the site asked for it
+    /// (`risk_fields = on`). `None` keeps every 0.2 byte intact.
+    pub risk: Option<RiskInfo>,
 }
 
 /// What one site did with one cycle.
@@ -248,6 +299,14 @@ impl Site {
                 return Outcome::NotPresent;
             }
         };
+        // 0.3, opt-in: the engine computes FrameRisk on every View pull;
+        // the daemon EXPOSES it only when the site asks. Verdict strings
+        // and gate semantics are never touched by this.
+        let risk = if self.conf.risk_fields {
+            render.risk().map(RiskInfo::from)
+        } else {
+            None
+        };
         let info = RenderInfo {
             verdict: report.verdict.to_string(),
             accuracy: report.accuracy,
@@ -256,6 +315,7 @@ impl Site {
             bits_per_frame: report.info_bits_per_frame,
             frames: frames.len(),
             frame_digest: format!("{:016x}", fnv1a64_words(&frame_words(&render))),
+            risk,
         };
         let decorative = report.verdict == Verdict::Decorative;
         if decorative && self.conf.gate == Gate::Refuse {
@@ -291,7 +351,7 @@ impl Site {
         ctx: &RenderContext,
         stamped: bool,
     ) -> String {
-        let v = Value::Obj(vec![
+        let mut v = Value::Obj(vec![
             ("site".to_string(), Value::Str(self.conf.name.clone())),
             ("ts".to_string(), Value::Num(ctx.ts_token.clone())),
             ("cycle".to_string(), Value::num_u(ctx.cycle)),
@@ -335,6 +395,43 @@ impl Site {
             ),
             ("stamped".to_string(), Value::Bool(stamped)),
         ]);
+        // 0.3 additive tail, `risk_fields = on` sites only: the flag-off
+        // lines are byte-identical to 0.2 (key order included). The risk
+        // keys are a prefix-spaced namespace so no consumer confuses them
+        // with the channel metrics above.
+        if let Some(ri) = &info.risk {
+            if let Value::Obj(pairs) = &mut v {
+                pairs.push((
+                    "risk_margin_fraction".to_string(),
+                    Value::num_f(ri.margin_fraction),
+                ));
+                pairs.push((
+                    "risk_absent_fraction".to_string(),
+                    Value::num_f(ri.absent_fraction),
+                ));
+                pairs.push((
+                    "risk_max_staleness".to_string(),
+                    ri.max_staleness.map(Value::num_u).unwrap_or(Value::Null),
+                ));
+                pairs.push((
+                    "risk_min_support".to_string(),
+                    Value::num_u(u64::from(ri.min_support)),
+                ));
+                pairs.push((
+                    "risk_alias_fold_fraction".to_string(),
+                    Value::num_f(ri.alias_fold_fraction),
+                ));
+                pairs.push((
+                    "risk_warn_aliasing".to_string(),
+                    Value::Bool(ri.warn_aliasing),
+                ));
+                pairs.push((
+                    "risk_frame_state".to_string(),
+                    Value::Str(ri.frame_state.to_string()),
+                ));
+                pairs.push(("risk_silent".to_string(), Value::Bool(ri.silent)));
+            }
+        }
         v.canonical() + "\n"
     }
 
@@ -370,7 +467,7 @@ impl Site {
             self.conf.layout.describe()
         ));
         s.push_str(&format!(
-            "verdict {}  own-accuracy {:.3}  accuracy {:.3}  contrast {:.3}  bits/frame {:.2}  frames {}  render {}\n",
+            "verdict {}  own-accuracy {:.3}  accuracy {:.3}  contrast {:.3}  bits/frame {:.2}  frames {}  render {}",
             info.verdict,
             info.accuracy_own,
             info.accuracy,
@@ -379,8 +476,30 @@ impl Site {
             info.frames,
             info.frame_digest
         ));
+        // 0.3: with `risk_fields = on` the verdict line gains its DATA-side
+        // companion tokens (the verdict words above stay exactly 0.2's);
+        // with the flag off this branch writes nothing and the line ends
+        // with the 0.2 newline.
+        if let Some(ri) = &info.risk {
+            s.push_str(&format!(
+                "\nrisk frame-state {}  absent {:.3}  min-support {}  max-staleness {}  alias-fold {:.3}  margin {:.3}  alias-warn {}",
+                ri.frame_state,
+                ri.absent_fraction,
+                ri.min_support,
+                ri.max_staleness
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                ri.alias_fold_fraction,
+                ri.margin_fraction,
+                ri.warn_aliasing,
+            ));
+        }
+        s.push('\n');
         if decorative {
             s.push_str("*** DECORATIVE at the battery's noise - DO NOT ACT ON THIS VIEW (gate = stamp) ***\n");
+        }
+        if info.risk.is_some_and(|ri| ri.silent) {
+            s.push_str("*** SILENT WINDOW: support 0 everywhere - the verdict grades the CHANNEL; this frame measured NOTHING (FrameRisk) ***\n");
         }
         let total = render.frames().len();
         for (i, frame) in render.frames().iter().enumerate() {

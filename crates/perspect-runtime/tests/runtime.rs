@@ -135,6 +135,7 @@ fn jsonl_conf(path: &Path) -> JsonlConf {
         interval_s: Some(0),
         ts_key: "unix_ts".to_string(),
         fields: fields(),
+        allowed_lateness: None,
     }
 }
 
@@ -635,7 +636,7 @@ fn renders_happen_for_present_observers_and_nowhere_else() {
     );
     let latest = fs::read_to_string(dir.join("out/dashboard/latest.txt")).unwrap();
     assert!(
-        latest.contains("perspect-runtime 0.2.0"),
+        latest.contains("perspect-runtime 0.3.0"),
         "provenance header: {latest}"
     );
     assert!(latest.contains("site dashboard"));
@@ -799,7 +800,7 @@ fn the_cli_reports_a_plan_runs_once_and_verifies_its_own_tape() {
     assert!(v.status.success());
     assert_eq!(
         String::from_utf8_lossy(&v.stdout).trim(),
-        "perspect-runtime 0.2.0"
+        "perspect-runtime 0.3.0"
     );
 
     let c = cli()
@@ -1157,6 +1158,7 @@ fn a_second_channel_moves_vy_and_the_tapped_field_labels_with_it() {
         interval_s: Some(0),
         ts_key: "unix_ts".into(),
         fields: vec![field_spec("ship:px:raw:0:800").unwrap()],
+        allowed_lateness: None,
     };
     let mut two = JsonlConf {
         fields: vec![field_spec("ship:px:raw:0:800:py").unwrap()],
@@ -1223,5 +1225,177 @@ fn bad_configuration_is_refused_with_every_problem_listed() {
     ] {
         assert!(joined.contains(want), "missing {want} in:\n{joined}");
     }
+    drop(fs::remove_dir_all(&dir));
+}
+
+// ---------------------------------------------------------------- 0.3 wiring ---
+
+/// A clocked jsonl stream whose third line is STAMPED BEHIND the head —
+/// the −474.7 d shape shrunk to tail scale (a replayed old log, a mixed
+/// epoch writer). `unix_ts` is the tail's ts_key.
+fn skewed_stream(dir: &Path) -> PathBuf {
+    let stream = dir.join("skew.jsonl");
+    let mut text = String::new();
+    for ts in [1000.0, 1120.0, 1010.0, 1150.0] {
+        text.push_str(&format!(
+            "{{\"schema\":\"box-state/v1\",\"unix_ts\":{ts},\"rails_uw\":{{\"VDD_GPU\":16000000}}}}\n"
+        ));
+    }
+    write(&stream, text.as_bytes());
+    stream
+}
+
+fn skewed_source(dir: &Path, lateness: Option<u64>) -> String {
+    let knob = match lateness {
+        Some(n) => format!("allowed_lateness = {n}\n"),
+        None => String::new(),
+    };
+    format!(
+        "[source.skew]\nkind = jsonl\npath = {}\nts_key = unix_ts\ninterval_s = 0\n{}field = watts:rails_uw>VDD_GPU:uw2w:0:40\n",
+        skewed_stream(dir).display(),
+        knob
+    )
+}
+
+#[test]
+fn a_governed_run_drops_late_records_with_a_tape_metric() {
+    let dir = workdir("governed");
+    let sites = site_text("dashboard", "skew", "hatch2x2", "e5", None, "stamp");
+    let conf = conf_text(&dir, &skewed_source(&dir, Some(60)), &sites);
+    let (report, log) = run_logged(&dir, &conf, 1);
+    // Accepted: t=0, t=120, t=150. Refused: the line at t=10 (one field
+    // per line, so records == accepted lines).
+    assert_eq!(report.counters.records, 3, "the late record never entered");
+    let joined = log.join("\n");
+    assert!(!joined.contains("FAIL"), "{joined}");
+    // The tape line carries the ledger, governed mode only.
+    let tape_text = fs::read_to_string(dir.join("tape/runtime.jsonl")).unwrap();
+    assert!(tape_text.contains("\"late_dropped\":1"), "{tape_text}");
+    assert!(tape_text.contains("\"allowed_lateness\":60"));
+    assert!(tape_text.contains("\"watermark_now\":150"));
+    // The RESULT line is the unchanged family shape (no new keys).
+    let result = report.counters.result_line(None);
+    assert!(
+        result.starts_with("RESULT cycles=")
+            && result.contains("gate_refusals=")
+            && result.ends_with("tape_head=-")
+    );
+    // And `check` states the governance in the plan.
+    let c = Conf::load(&write_conf(&dir, &conf)).unwrap();
+    let (plan, _) = run::plan(&c, false);
+    assert!(plan.contains("allowed_lateness=60s (governed)"), "{plan}");
+    assert!(plan.contains("RESULT plan_sources=1 plan_sites=1 plan_warnings=0"));
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn an_ungoverned_run_keeps_every_0_2_byte() {
+    let dir = workdir("ungoverned");
+    let sites = site_text("dashboard", "skew", "hatch2x2", "e5", None, "stamp");
+    let conf = conf_text(&dir, &skewed_source(&dir, None), &sites);
+    let (report, _) = run_logged(&dir, &conf, 1);
+    // 0.2 law, kept verbatim: the past-stamped line enters like any other.
+    assert_eq!(report.counters.records, 4);
+    let tape_text = fs::read_to_string(dir.join("tape/runtime.jsonl")).unwrap();
+    for k in ["late_dropped", "allowed_lateness", "watermark_now"] {
+        assert!(
+            !tape_text.contains(k),
+            "ungoverned tape bytes must be 0.2's: {k}"
+        );
+    }
+    let c = Conf::load(&write_conf(&dir, &conf)).unwrap();
+    let (plan, _) = run::plan(&c, false);
+    assert!(!plan.contains("allowed_lateness"), "{plan}");
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn risk_fields_on_adds_the_framerisk_line_without_moving_the_verdict_surface() {
+    let dir = workdir("riskfields");
+    let stream = dir.join("stream.jsonl");
+    write(&stream, BOX_STATE_JSONL.as_bytes());
+    let sources = format!(
+        "[source.stream]\nkind = jsonl\npath = {}\nts_key = unix_ts\ninterval_s = 0\n{}",
+        stream.display(),
+        SOURCE_FIELDS
+    );
+    let quiet = site_text("plain", "stream", "hatch2x2", "e5", None, "stamp");
+    let loud = format!(
+        "{}risk_fields = on\n",
+        site_text("risky", "stream", "hatch2x2", "e5", None, "stamp")
+    );
+    let conf = conf_text(&dir, &sources, &(quiet + "\n" + &loud));
+    let (_, log) = run_logged(&dir, &conf, 1);
+    let plain_latest = fs::read_to_string(dir.join("out/plain/latest.txt")).unwrap();
+    let risky_latest = fs::read_to_string(dir.join("out/risky/latest.txt")).unwrap();
+    // Flag OFF: not one byte of the new vocabulary appears.
+    assert!(!plain_latest.contains("risk "), "{plain_latest}");
+    assert!(!plain_latest.contains("SILENT"));
+    let plain_json = fs::read_to_string(dir.join("out/plain/renders.jsonl")).unwrap();
+    assert!(!plain_json.contains("risk_"), "{plain_json}");
+    // Flag ON: the verdict line keeps its 0.2 words verbatim and gains the
+    // FrameRisk companion line; renders.jsonl gains the namespaced keys.
+    assert!(
+        risky_latest.contains("verdict legible ")
+            || risky_latest.contains("verdict partially legible "),
+        "verdict vocabulary must be intact: {risky_latest}"
+    );
+    assert!(
+        risky_latest.contains("\nrisk frame-state "),
+        "{risky_latest}"
+    );
+    assert!(risky_latest.contains("alias-fold"));
+    assert!(risky_latest.contains("min-support"));
+    let risky_json = fs::read_to_string(dir.join("out/risky/renders.jsonl")).unwrap();
+    for k in [
+        "risk_margin_fraction",
+        "risk_absent_fraction",
+        "risk_max_staleness",
+        "risk_min_support",
+        "risk_alias_fold_fraction",
+        "risk_warn_aliasing",
+        "risk_frame_state",
+        "risk_silent",
+    ] {
+        assert!(risky_json.contains(k), "missing {k} in {risky_json}");
+    }
+    // A dense real render is never silent, and the cycle log line for the
+    // flagged site carries its state token while the plain one does not.
+    assert!(risky_json.contains("\"risk_silent\":false"), "{risky_json}");
+    let joined = log.join("\n");
+    assert!(
+        joined.contains("render site=risky") && joined.contains(" risk-state="),
+        "{joined}"
+    );
+    let plain_line = log
+        .iter()
+        .find(|l| l.contains("render site=plain"))
+        .expect("plain render line");
+    assert!(!plain_line.contains("risk-state="), "{plain_line}");
+    // The flagged site's plan line shows it; nothing else moved.
+    let c = Conf::load(&write_conf(&dir, &conf)).unwrap();
+    let (plan, _) = run::plan(&c, false);
+    assert!(plan.contains("risk_fields=on"), "{plan}");
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn the_new_keys_are_validated_like_the_old_ones() {
+    let dir = workdir("newkeys");
+    let p = write_conf(
+        &dir,
+        "[runtime]\nnode = 1\ninterval_s = 1\nretention = 4\ntape = t\nout = o\n\n[source.a]\nkind = jsonl\npath = x.jsonl\nfield = w:rails_uw>VDD_GPU:uw2w\nallowed_lateness = soon\n\n[site.s]\nsource = a\nwindow = 5\nstride = 1\nreduction = mean\nencoding = hatch2x2\nlayout = e5\nrisk_fields = yes\n",
+    );
+    let errs = Conf::load(&p).expect_err("must not load");
+    let joined = errs.join("\n");
+    assert!(
+        joined.contains("[source.a] `allowed_lateness = soon`")
+            || joined.contains("allowed_lateness"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("risk_fields `yes`: want on|off"),
+        "{joined}"
+    );
     drop(fs::remove_dir_all(&dir));
 }

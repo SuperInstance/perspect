@@ -39,6 +39,18 @@
 //!   materialised carries its `grade` verdict, and a decorative verdict is
 //!   either stamped or refused per site policy ([`conf::Gate`]).
 //!
+//! 0.3 consumes the engine's data-side additions, both strictly opt-in so
+//!   every 0.2 config keeps its exact bytes (the running fleet dashboard's
+//!   legible/DECORATIVE/refused vocabulary is load-bearing): jsonl tails
+//!   carry a `perspect::tick::Watermark` and, with `allowed_lateness`, a
+//!   real arrival gate (past-stamped records are refused-with-metric, never
+//!   silently inserted — M4 review B1/A3); `risk_fields = on` sites expose
+//!   the engine's per-frame `FrameRisk` (support floor, absent fraction,
+//!   staleness, alias-fold evidence) as additive keys on `renders.jsonl`
+//!   and a risk line on `latest.txt`. The gate cache, shape-keyed memo and
+//!   pin/refcount GC are the engine's and work through the unchanged
+//!   `Digest` calls, invisible at this level by design.
+//!
 //! std only, no async runtime, no unsafe: a single-threaded poll loop is the
 //! correct v1 for a daemon that wakes every few seconds to read a snapshot.
 //! 0.2 keeps the daemon restartable: jsonl tails resume from a persisted,

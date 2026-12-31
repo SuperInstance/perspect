@@ -9,6 +9,11 @@ observers that are actually there**.
 legibility battery as the gate. It had no wires. This crate is the
 "connected to ground-truth streams" box of
 `perspect-engine-design.md` §3 and the `perspect-runtime` item of §6.
+`perspect` 0.3 added the data-side channels (per-frame `FrameRisk`, `Field`
+support/staleness/absent, the watermark-as-now) purely additively; this 0.3.0
+follow-on consumes them — opt-in, so every existing 0.2 config keeps its exact
+bytes on every surface (the fleet dashboard's verdict vocabulary is
+load-bearing).
 
 ```text
  sources                     RUNTIME                        sites
@@ -44,6 +49,18 @@ Zero async, zero threads beyond the poll loop, std only for everything except
     rotation checks pass (file not shrunk, first line re-hashes to the
     recorded head digest); a replaced or truncated file logs a WARN and
     restarts from genesis. A re-read is recoverable; a mis-tail is not.
+  * 0.3: each tail carries a live `perspect::tick::Watermark` of its own
+    stream time (head persisted in `<tape>.offsets.json`, so the closed line
+    survives a restart). With `allowed_lateness = SECONDS` the watermark also
+    GATES arrivals: a record stamped further behind the tail's `now` than the
+    grace is refused at the door, counted (`late_dropped`, with
+    `watermark_now`, on the tape line), and kept out of the trend chain —
+    the −474.7 d shape (M4 review B1/A3) as the tail actually handles it.
+    Without the key every record enters exactly as in 0.2 and no extra keys
+    are written; the min-over-ACTIVE-PRODUCERS definition of `now` is
+    inert-but-correct while every source is single-producer (a one-member
+    min is that member's head), and arms itself the day a source gains a
+    second writer.
 * **One mapping, both adapters** (`[design]`). For a field with a declared
   span `LOW:HIGH`: `x = (display - low)/(high - low)` clamped to `[0,1]`,
   `y = the field's slot` in `field =` order, `vx = Δlevel`,
@@ -139,6 +156,9 @@ path = stream.jsonl
 ts_key = unix_ts             # empty = order by accepted-line index
 field = watts:rails_uw>VDD_GPU:uw2w:0:40
 field = ship:s0>x:raw:-4500:4500:s0>y  # trailing path feeds vy (0.2)
+# allowed_lateness = 60      # 0.3, optional: arm the watermark arrival gate
+                             # (stream seconds). Unset = 0.2 behaviour: every
+                             # record enters, past-stamped ones included.
 
 [site.dashboard]
 source = thor,stream
@@ -150,6 +170,11 @@ layout = e5                  # e5|hatch3x3|glyph3x5|COLS,ROWS,CW,CH
 presence = presence/dashboard.watch
 presence_max_age_s = 30
 gate = stamp                 # stamp | refuse on a decorative verdict
+# risk_fields = on           # 0.3, optional (default off): renders.jsonl
+                             # gains additive risk_* keys and latest.txt gains
+                             # a FrameRisk line (+ a SILENT banner when the
+                             # window measured nothing). With the key absent
+                             # every render byte is the 0.2 surface.
 ```
 
 `>` separates a JSON key path (`rails_uw>VDD_GPU`) because the fleet's own keys
@@ -227,7 +252,7 @@ crates/perspect-runtime
   tests/runtime.rs integration: tails, chain, presence, gate, CLI exit codes
 ```
 
-## Deliberate limits of 0.2
+## Deliberate limits (0.2, still standing at 0.3)
 
 * **No async, no threads.** A daemon that wakes every few seconds to read a
   snapshot does not need an executor; `perspect` 0.2's own rule was no async
@@ -257,6 +282,27 @@ crates/perspect-runtime
   `box-state/v1`. It will misread a document that quotes a key name inside a
   string value, and it does not interpret `\` escapes. Both are stated in
   `scan.rs` rather than papered over.
+
+## Resolved in 0.3 (the engine follow-on train)
+
+* **`now` exists at the tail.** Every jsonl source tracks its stream
+  watermark live and persists it across restarts; a governed tail
+  (`allowed_lateness`) refuses past-stamped records with a counted metric
+  instead of silently inserting them into history. What is still
+  deliberately single-producer: the daemon tails one file per source, so the
+  watermark's min-over-active-producers never has two members to take — the
+  semantics are wired, the multi-producer stress case waits for a real
+  second producer (per triage §4: partitioned merge semantics are testable
+  only then).
+* **The gate's data-side companion is visible.** `risk_fields = on` sites
+  publish the engine's per-frame `FrameRisk` — absent fraction, support
+  floor, staleness, alias-fold evidence, and the SILENT verdict-of-nothing
+  banner — beside the unchanged channel verdict. Off by default: no existing
+  consumer sees a byte change.
+* Everything the engine added for 0.3 (gate cache per perspective address,
+  shape-keyed tap memo, pin/refcount entry GC) runs underneath the unchanged
+  `Digest::pull`/`ingest_records` calls — free at this level, pinned by the
+  engine's own tests.
 
 ## Resolved in 0.2 (from live use the same night 0.1 shipped)
 

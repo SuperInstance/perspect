@@ -27,17 +27,38 @@
 //! * `ts_key` names the line's clock as a `>`-path (default `unix_ts`). Empty
 //!   means the file has no clock: record time is then the accepted-line
 //!   index, which is honest ordering without pretending to a clock.
+//! * 0.3: every tail carries a `perspect::tick::Watermark` of its own stream
+//!   time — live bookkeeping (the head persists in `<tape>.offsets.json`, so
+//!   the closed line survives a restart). With `allowed_lateness = SECONDS`
+//!   the watermark also GATES arrivals: a record stamped further behind the
+//!   tail's `now` than the grace is refused at the door (`Arrived::Late`),
+//!   counted in `late_dropped`, and written on the tape line with
+//!   `watermark_now` — never silently inserted into history (M4 review
+//!   B1/A3, the −474.7 d shape). Unset, the grace is infinite and the 0.2
+//!   behaviour is exact: every record enters, no extra tape keys, the tail
+//!   just knows where its head is. Multi-producer `now` (min over active
+//!   producers) is inert-but-correct until a source gains a second writer.
 
 use std::io::{Read, Seek};
 
 use fleet_cell::json::Value;
 use fleet_cell::sha256::sha256_hex;
 use perspect::tap::TimestampedRecord;
+use perspect::tick::{Arrived, Watermark};
 
 use crate::conf::JsonlConf;
 use crate::offsets::TailState;
 use crate::scan;
 use crate::source::{FieldStream, Poll, PollStatus, Source};
+
+// The jsonl tail is ONE producer to its watermark today (the daemon tails
+// one file per source). The producer id is a formality until a
+// multi-producer source exists; the semantics it exercises
+// (`Watermark::ingest`, closed-line refusal, drop-with-metric) are the
+// engine's, and the min-over-producers definition of `now` arms itself the
+// day a tail gains a second writer — until then the live wiring is the
+// head + the gated line, and the min-over-set is inert but correct (a
+// single-member min is the head).
 
 /// A tailed file plus the fields to read out of its lines.
 #[derive(Clone, Debug)]
@@ -57,6 +78,14 @@ pub struct JsonlTail {
     /// sha256 of the file's first complete line, recorded as it was consumed
     /// (the rotation witness — see [`crate::offsets`]).
     head_sha: Option<String>,
+    /// 0.3: this tail's watermark-as-now (M4 review B1). It tracks the
+    /// highest stream tick seen; when `allowed_lateness` is configured it
+    /// also defines the CLOSED LINE past-stamped records may not enter.
+    watermark: Watermark,
+    /// Records refused by the arrival gate (`Arrived::Late`), counted —
+    /// never silent. Only reachable when the source configures
+    /// `allowed_lateness`.
+    late_dropped: u64,
 }
 
 impl JsonlTail {
@@ -85,7 +114,16 @@ impl JsonlTail {
             origin: None,
             index: 0,
             head_sha: None,
+            watermark: Watermark::new(),
+            late_dropped: 0,
         }
+    }
+
+    /// The effective lateness allowance: the configured grace, or
+    /// `u64::MAX` = UNGOVERNED — no closed line is reachable, every
+    /// arrival enters, exactly the 0.2 behaviour (the default).
+    fn lateness(&self) -> u64 {
+        self.conf.allowed_lateness.unwrap_or(u64::MAX)
     }
 
     /// Adopt a persisted position the caller has already verified against the
@@ -104,6 +142,15 @@ impl JsonlTail {
         self.malformed = st.malformed;
         self.restarted = st.restarted;
         self.head_sha = st.head_sha256.clone();
+        // 0.3: the closed line survives the restart with the position, so a
+        // governed tail resumes governing immediately instead of treating
+        // its first post-restart batch as the founding event. A 0.2 file
+        // (no `watermark` key) relearns the head from the stream.
+        self.watermark = Watermark::new();
+        if let Some(head) = st.watermark {
+            self.watermark.ack(0, head);
+        }
+        self.late_dropped = st.late_dropped;
     }
 
     /// The current resumable position, as the offsets store records it.
@@ -119,6 +166,8 @@ impl JsonlTail {
             malformed: self.malformed,
             restarted: self.restarted,
             head_sha256: self.head_sha.clone(),
+            watermark: self.watermark.producer_head(0),
+            late_dropped: self.late_dropped,
         }
     }
 
@@ -135,6 +184,19 @@ impl JsonlTail {
     /// Lines skipped as malformed.
     pub fn malformed(&self) -> u64 {
         self.malformed
+    }
+
+    /// Records the 0.3 arrival gate refused as past-stamped (0 until a
+    /// source configures `allowed_lateness` — ungoverned tails never drop).
+    pub fn late_dropped(&self) -> u64 {
+        self.late_dropped
+    }
+
+    /// The tail's watermark `now` (its highest acknowledged stream tick;
+    /// `None` before the first accepted line). Live even ungoverned — the
+    /// head is honest bookkeeping; only the GATE is the knob.
+    pub fn watermark_now(&self) -> Option<u64> {
+        self.watermark.now()
     }
 
     /// Map the new bytes of the file into records plus tape provenance.
@@ -188,6 +250,18 @@ impl JsonlTail {
                 (Some(a), Some(v)) => ((v - a).max(0.0)).round() as u64,
                 (_, None) => self.index,
             };
+            // The arrival gate (0.3, `perspect::tick::Watermark::ingest`):
+            // judge this stamp BEFORE the arrival moves anything. Ungoverned
+            // tails pass `u64::MAX` as the grace, so the closed line is
+            // unreachable and this is `ack`-only — 0.2 bytes, 0.2 behaviour.
+            // A governed tail refuses a past-stamped record at the door:
+            // dropped-with-metric, the trend chain never sees it, history is
+            // never silently rewritten. (`late_dropped` counts them.)
+            if matches!(self.watermark.ingest(0, t, self.lateness()), Arrived::Late) {
+                self.late_dropped += 1;
+                self.index += 1;
+                continue;
+            }
             let mut values: Vec<(String, f64, Option<f64>)> = Vec::new();
             for stream in &mut self.streams {
                 match scan::path_number(line, &stream.spec.path) {
@@ -231,7 +305,7 @@ impl JsonlTail {
                 ("fields", fields),
             ]));
         }
-        let detail = vec![
+        let mut detail = vec![
             ("lines".to_string(), Value::num_u(series.len() as u64)),
             ("offset_before".to_string(), Value::num_u(before)),
             ("offset_after".to_string(), Value::num_u(self.offset)),
@@ -240,15 +314,31 @@ impl JsonlTail {
             ("blanks".to_string(), Value::num_u(self.blanks)),
             ("malformed".to_string(), Value::num_u(self.malformed)),
             ("restarted_total".to_string(), Value::num_u(self.restarted)),
-            (
-                "head_sha256".to_string(),
-                self.head_sha
-                    .as_deref()
-                    .map(|s| Value::Str(s.to_string()))
-                    .unwrap_or(Value::Null),
-            ),
-            ("series".to_string(), Value::Arr(series)),
         ];
+        // 0.3 watermark keys, governed mode ONLY: an ungoverned tail's
+        // measurement (and therefore its tape bytes) stays exactly 0.2's.
+        if self.conf.allowed_lateness.is_some() {
+            detail.push((
+                "allowed_lateness".to_string(),
+                Value::num_u(self.lateness()),
+            ));
+            detail.push((
+                "watermark_now".to_string(),
+                self.watermark
+                    .now()
+                    .map(Value::num_u)
+                    .unwrap_or(Value::Null),
+            ));
+            detail.push(("late_dropped".to_string(), Value::num_u(self.late_dropped)));
+        }
+        detail.push((
+            "head_sha256".to_string(),
+            self.head_sha
+                .as_deref()
+                .map(|s| Value::Str(s.to_string()))
+                .unwrap_or(Value::Null),
+        ));
+        detail.push(("series".to_string(), Value::Arr(series)));
         (records, detail)
     }
 
@@ -349,6 +439,7 @@ mod tests {
             interval_s: Some(1),
             ts_key: ts_key.into(),
             fields: vec![field_spec("w:rails_uw>VDD_GPU:uw2w:0:40").unwrap()],
+            allowed_lateness: None,
         }
     }
 
@@ -462,6 +553,9 @@ mod tests {
             want.offset = b.offset();
             want.lines = 4;
             want.index = 4;
+            // 0.3: the restored tail adopted the persisted head (30) and
+            // advanced it through its own stream (60, then 90).
+            want.watermark = Some(90);
             want
         });
         // A state earned on a different path is refused, not adopted.
@@ -495,5 +589,104 @@ mod tests {
         );
         // 16 of span 0..40 = level 0.4, from 0.0 -> vy = 0.4 exactly.
         assert!((b[0].vy - 0.4).abs() < 1e-9, "vy = {:?}", b[0].vy);
+    }
+
+    /// 0.3: an ungoverned tail still KNOWS its watermark head (live
+    /// bookkeeping), but nothing is gated and the governed tape keys stay
+    /// unwritten — the 0.2 measurement bytes are untouched.
+    #[test]
+    fn the_watermark_is_live_but_inert_when_ungoverned() {
+        let mut t = JsonlTail::new(&conf("unix_ts"), 1);
+        let (recs, detail) = t.read_chunk(&format!(
+            "{}\n{}\n",
+            line(1000.0, 8_000_000),
+            line(1030.0, 9_000_000)
+        ));
+        assert_eq!(recs.len(), 2, "ungoverned: everything enters (0.2)");
+        assert_eq!(t.watermark_now(), Some(30), "the head is tracked anyway");
+        assert_eq!(t.late_dropped(), 0);
+        for k in ["late_dropped", "allowed_lateness", "watermark_now"] {
+            assert!(
+                !detail.iter().any(|(key, _)| key == k),
+                "ungoverned measurement must stay 0.2 bytes"
+            );
+        }
+        // Even a past-stamped line enters ungoverned — 0.2 behaviour, kept.
+        let (late, _) = t.read_chunk(&format!("{}\n", line(1010.0, 8_500_000)));
+        assert_eq!(late.len(), 1);
+        assert_eq!(
+            t.watermark_now(),
+            Some(30),
+            "an old ack never moves the head"
+        );
+    }
+
+    fn governed_conf(lateness: u64) -> JsonlConf {
+        JsonlConf {
+            allowed_lateness: Some(lateness),
+            ..conf("unix_ts")
+        }
+    }
+
+    /// 0.3: with the knob set, a record stamped behind the closed line is
+    /// refused AT THE DOOR: not in the window, not in the trend chain,
+    /// counted on the tape line — the −474.7 d shape as the jsonl tail
+    /// actually handles it (M4 review B1/A3).
+    #[test]
+    fn a_governed_tail_refuses_past_stamped_arrivals() {
+        let mut t = JsonlTail::new(&governed_conf(60), 1);
+        let (a, _) = t.read_chunk(&format!("{}\n", line(1000.0, 8_000_000))); // t=0
+        let (b, _) = t.read_chunk(&format!("{}\n", line(1120.0, 9_000_000))); // t=120
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(t.watermark_now(), Some(120));
+        // closed line = 120 - 60 = 60: t=10 is behind it.
+        let (c, detail) = t.read_chunk(&format!("{}\n", line(1010.0, 8_500_000)));
+        assert!(c.is_empty(), "a past-stamped record never enters");
+        assert_eq!(t.late_dropped(), 1);
+        assert_eq!(t.lines(), 2, "refused is not accepted");
+        let want =
+            |k: &str| -> Option<&Value> { detail.iter().find(|(key, _)| key == k).map(|(_, v)| v) };
+        assert_eq!(want("allowed_lateness"), Some(&Value::num_u(60)));
+        assert_eq!(want("watermark_now"), Some(&Value::num_u(120)));
+        assert_eq!(want("late_dropped"), Some(&Value::num_u(1)));
+        // The trend chain never saw the refused value: next fresh sample
+        // deltas against the LAST ACCEPTED level, not against the ghost.
+        let (d, _) = t.read_chunk(&format!("{}\n", line(1150.0, 10_000_000)));
+        assert_eq!(d[0].t, 150);
+        assert!(d[0].vx > 0.0, "delta vs the accepted predecessor");
+        assert_eq!(t.late_dropped(), 1, "on-time arrivals do not change it");
+    }
+
+    /// 0.3: the closed line survives the restart with the position — a
+    /// resumed governed tail refuses from batch one (the whole point of
+    /// persisted offsets applied to the watermark).
+    #[test]
+    fn the_closed_line_survives_a_restart() {
+        let mut a = JsonlTail::new(&governed_conf(60), 1);
+        a.read_chunk(&format!("{}\n", line(1000.0, 8_000_000)));
+        a.read_chunk(&format!("{}\n", line(1120.0, 9_000_000)));
+        let st = a.tail_state();
+        assert_eq!(st.watermark, Some(120), "the head persists with the tail");
+        let mut b = JsonlTail::new(&governed_conf(60), 1);
+        b.restore(&st);
+        assert_eq!(b.watermark_now(), Some(120));
+        let (late, _) = b.read_chunk(&format!("{}\n", line(1010.0, 8_500_000)));
+        assert!(late.is_empty(), "resumed governing, not relearning");
+        assert_eq!(b.late_dropped(), 1);
+        // And a state from the 0.2 era (no watermark key) still resumes —
+        // the tail simply relearns its head, position honesty unchanged.
+        let mut old_style = st.clone();
+        old_style.watermark = None;
+        old_style.late_dropped = 0;
+        old_style.path = st.path.clone();
+        let mut c = JsonlTail::new(&governed_conf(60), 1);
+        c.restore(&old_style);
+        assert_eq!(
+            c.watermark_now(),
+            None,
+            "0.2 state: head unknown, not invented"
+        );
+        let (n, _) = c.read_chunk(&format!("{}\n", line(1010.0, 8_500_000)));
+        assert_eq!(n.len(), 1, "no closed line yet: nothing is refused yet");
     }
 }

@@ -306,8 +306,14 @@ pub fn run(conf: &Conf, opts: &Options, log: &mut dyn FnMut(&str)) -> Result<Rep
             match &outcome {
                 Outcome::Rendered(info) | Outcome::Stamped(info) => {
                     c.renders += 1;
+                    // 0.3: `risk_fields = on` appends the frame-state token
+                    // to the cycle line; default sites log 0.2 bytes.
+                    let risk_tag = match &info.risk {
+                        Some(ri) => format!(" risk-state={} silent={}", ri.frame_state, ri.silent),
+                        None => String::new(),
+                    };
                     log(&format!(
-                        "cycle {cycle}: render site={} verdict={} own-acc={:.3} contrast={:.3} frames={} stamp={} digest={} -> {}",
+                        "cycle {cycle}: render site={} verdict={} own-acc={:.3} contrast={:.3} frames={} stamp={} digest={}{} -> {}",
                         site.name(),
                         info.verdict,
                         info.accuracy_own,
@@ -315,6 +321,7 @@ pub fn run(conf: &Conf, opts: &Options, log: &mut dyn FnMut(&str)) -> Result<Rep
                         info.frames,
                         matches!(outcome, Outcome::Stamped(_)),
                         info.frame_digest,
+                        risk_tag,
                         site.out_dir().join("latest.txt").display()
                     ));
                 }
@@ -613,7 +620,7 @@ pub fn plan(conf: &Conf, probe: bool) -> (String, usize) {
             }
             SourceConf::Jsonl(j) => {
                 s.push_str(&format!(
-                    "  {} jsonl  path={} ts_key={} interval_s={}\n",
+                    "  {} jsonl  path={} ts_key={} interval_s={}{}\n",
                     j.name,
                     j.path.display(),
                     if j.ts_key.is_empty() {
@@ -621,7 +628,13 @@ pub fn plan(conf: &Conf, probe: bool) -> (String, usize) {
                     } else {
                         &j.ts_key
                     },
-                    j.interval_s.unwrap_or(conf.runtime.interval_s)
+                    j.interval_s.unwrap_or(conf.runtime.interval_s),
+                    // governed tails say so in the plan; ungoverned plans
+                    // stay byte-identical to 0.2
+                    match j.allowed_lateness {
+                        Some(n) => format!(" allowed_lateness={n}s (governed)"),
+                        None => String::new(),
+                    }
                 ));
                 for f in &j.fields {
                     s.push_str(&format!(
@@ -670,7 +683,7 @@ pub fn plan(conf: &Conf, probe: bool) -> (String, usize) {
             },
         };
         s.push_str(&format!(
-            "  {}  sources={}  tap={}  encoding={}  layout={}  gate={}\n      presence: {}\n",
+            "  {}  sources={}  tap={}  encoding={}  layout={}  gate={}{}\n      presence: {}\n",
             site.name,
             site.sources.join(","),
             describe_shape(site),
@@ -679,6 +692,12 @@ pub fn plan(conf: &Conf, probe: bool) -> (String, usize) {
             match site.gate {
                 crate::conf::Gate::Stamp => "stamp",
                 crate::conf::Gate::Refuse => "refuse",
+            },
+            // 0.3: flagged sites show it; flag-off plans are 0.2 bytes
+            if site.risk_fields {
+                "  risk_fields=on"
+            } else {
+                ""
             },
             presence
         ));

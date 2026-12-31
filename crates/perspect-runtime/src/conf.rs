@@ -320,6 +320,17 @@ pub struct JsonlConf {
     pub ts_key: String,
     /// Fields to map.
     pub fields: Vec<FieldSpec>,
+    /// The watermark's lateness allowance for this tail, in the stream's own
+    /// time units (whole seconds since the first accepted sample, or the line
+    /// index for a clockless file). `None` = UNGOVERNED: every record enters
+    /// exactly as in 0.2, and the tail's `perspect::tick::Watermark` only
+    /// tracks its head (single producer today — the min-over-producers
+    /// semantics arm themselves when a multi-producer source exists).
+    /// `Some(n)` arms the arrival gate (`Watermark::ingest`): a record
+    /// stamped more than `n` behind the tail's watermark is refused entry —
+    /// dropped-with-metric (`late_dropped` rides the tape line), never
+    /// silently inserted into history (the −474.7 d shape, M4 review B1/A3).
+    pub allowed_lateness: Option<u64>,
 }
 
 /// How a decorative verdict is handled: the design allows either
@@ -443,6 +454,14 @@ pub struct SiteConf {
     pub presence_max_age_s: u64,
     /// What to do with a decorative verdict.
     pub gate: Gate,
+    /// Expose the 0.3 `FrameRisk` channels on the verdict path
+    /// (`risk_fields = on`, default `off`): `renders.jsonl` lines gain
+    /// additive `risk_*` keys and the `latest.txt` verdict line gains its
+    /// risk tokens (plus a SILENT banner when the frame measured nothing —
+    /// `FrameRisk::silent`). With the flag off every byte of the 0.2
+    /// verdict surface is unchanged: the legible/DECORATIVE/refused
+    /// vocabulary is load-bearing for live consumers.
+    pub risk_fields: bool,
 }
 
 impl SiteConf {
@@ -937,7 +956,14 @@ fn source_section(name: &str, keys: &Keys<'_>, errs: &mut Vec<String>) -> Option
         "jsonl" => {
             reject_unknown(
                 keys,
-                &["kind", "path", "ts_key", "interval_s", "field"],
+                &[
+                    "kind",
+                    "path",
+                    "ts_key",
+                    "interval_s",
+                    "field",
+                    "allowed_lateness",
+                ],
                 &where_,
                 errs,
             );
@@ -951,12 +977,15 @@ fn source_section(name: &str, keys: &Keys<'_>, errs: &mut Vec<String>) -> Option
             let ts_key = one(keys, "ts_key")
                 .map(|(v, _)| v.to_string())
                 .unwrap_or_else(|| "unix_ts".to_string());
+            let allowed_lateness =
+                opt_num::<u64>(keys, "allowed_lateness", &where_, errs).flatten();
             Some(SourceConf::Jsonl(JsonlConf {
                 name: name.to_string(),
                 path,
                 interval_s: interval,
                 ts_key,
                 fields,
+                allowed_lateness,
             }))
         }
         other => {
@@ -1052,6 +1081,7 @@ fn site_section(
             "presence",
             "presence_max_age_s",
             "gate",
+            "risk_fields",
         ],
         &where_,
         errs,
@@ -1129,6 +1159,20 @@ fn site_section(
         },
         None => Gate::Stamp,
     };
+    // 0.3, default OFF: the FrameRisk exposure is opt-in so the 0.2 verdict
+    // surface (the dashboard's legible/DECORATIVE/refused vocabulary) stays
+    // byte-identical for every config that does not ask for the new keys.
+    let risk_fields = match one(keys, "risk_fields") {
+        Some((v, line)) => match v {
+            "on" => true,
+            "off" => false,
+            other => {
+                errs.push(format!("line {line}: risk_fields `{other}`: want on|off"));
+                false
+            }
+        },
+        None => false,
+    };
     if let (Some(enc), Some(lay)) = (encoding, layout) {
         if let Some((cw, ch)) = cell_requirement(enc) {
             let g = lay.resolve().grid;
@@ -1160,6 +1204,7 @@ fn site_section(
         presence,
         presence_max_age_s,
         gate,
+        risk_fields,
     })
 }
 

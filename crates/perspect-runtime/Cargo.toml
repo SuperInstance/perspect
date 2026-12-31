@@ -1,13 +1,13 @@
 # The daemon leg of the family: it connects the `perspect` engine (0.2/0.3) to
 # live ground-truth streams. Versioned on its own so adding the runtime does
-# not force a re-publish of `perspect` / `perspect-lab` (the workspace holds
-# them at 0.2.0 (perspect itself went explicit
-# at 0.3.0 so the additive gate-cache/watermark release ships without a
-# coordinated family bump); cargo allows per-crate versions).
+# not force a re-publish of `perspect` / `perspect-lab` (the workspace now
+# holds them at 0.3.0 — perspect went explicit at 0.3.0 with the additive
+# gate-cache/watermark release, and 0.3.0 of the whole family shipped on the
+# follow-on train: lab next, cargo allows per-crate versions).
 [package]
 name = "perspect-runtime"
 description = "The perspect runtime: tail ground-truth streams, append united ticks to a hash-chained tape, serve shaped taps, and render frames only for present observers."
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -3,7 +3,11 @@ resolver = "2"
 members = ["crates/perspect", "crates/perspect-lab", "crates/perspect-runtime"]
 
 [workspace.package]
-version = "0.2.0"
+# 0.3.0: the family follow-on train — perspect-lab moves on this version
+# (its 0.3.0 demos ride the new engine channels); perspect carries its own
+# explicit 0.3.0 and perspect-runtime its own explicit 0.3.0 (tags v0.3.0
+# and runtime-v0.3.0).
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"

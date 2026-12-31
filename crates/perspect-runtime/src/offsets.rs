@@ -76,6 +76,18 @@ pub struct TailState {
     /// sha256 of the file's first complete line, recorded when it was
     /// consumed. `None` while no line has been consumed yet.
     pub head_sha256: Option<String>,
+    /// 0.3: the tail's watermark head (highest stream tick acknowledged by
+    /// its single producer) — the closed line survives a restart, so a
+    /// governed tail does not treat its first post-restart batch as the
+    /// founding event. `None` = nothing acknowledged yet. Absent from 0.2
+    /// documents, which parse as `None` (the watermark then relearns from
+    /// the resumed stream — position honesty never depends on it).
+    pub watermark: Option<u64>,
+    /// 0.3: past-stamped records refused by the arrival gate (jsonl tails
+    /// with `allowed_lateness` set). A counter, like `lines`: a 0.2
+    /// document missing it resumes the count at 0; a 0.2 reader ignores
+    /// the key entirely (from_value reads only fields it knows).
+    pub late_dropped: u64,
 }
 
 impl TailState {
@@ -104,6 +116,11 @@ impl TailState {
                     .map(|s| Value::Str(s.to_string()))
                     .unwrap_or(Value::Null),
             ),
+            (
+                "watermark".to_string(),
+                self.watermark.map(Value::num_u).unwrap_or(Value::Null),
+            ),
+            ("late_dropped".to_string(), Value::num_u(self.late_dropped)),
         ])
     }
 
@@ -144,6 +161,18 @@ impl TailState {
             malformed: num("malformed")?,
             restarted: num("restarted")?,
             head_sha256,
+            // 0.3 keys are OPTIONAL by contract: a 0.2 document is whole,
+            // not half-parsed (these are freshness/counter fields — the
+            // mis-tail risk lives entirely in the keys above, which stay
+            // mandatory). A present-but-broken 0.3 value is still an error.
+            watermark: match v.get("watermark") {
+                None | Some(Value::Null) => None,
+                Some(x) => Some(x.as_u64().ok_or("`watermark` is not a whole number")?),
+            },
+            late_dropped: match v.get("late_dropped") {
+                None | Some(Value::Null) => 0,
+                Some(x) => x.as_u64().ok_or("`late_dropped` is not a whole number")?,
+            },
         })
     }
 }
@@ -414,6 +443,8 @@ mod tests {
             malformed: 2,
             restarted: 0,
             head_sha256: Some(fleet_cell::sha256::sha256_hex(b"first line\n")),
+            watermark: Some(1798701234),
+            late_dropped: 0,
         }
     }
 
