@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use perspect_runtime::run::{self, Options};
 use perspect_runtime::{tape, NAME, VERSION};
 
-const USAGE: &str = r#"perspect-runtime 0.1.0 — the perspect engine, connected to ground truth
+const USAGE: &str = r#"perspect-runtime 0.1.1 — the perspect engine, connected to ground truth
 
 usage:
   perspect-runtime run   --config runtime.conf [--cycles N] [--once] [--interval S]

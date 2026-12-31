@@ -9,6 +9,37 @@ The three crates are versioned independently now. `perspect` and
 `perspect-runtime` carries its own `0.1.0` and is tagged `runtime-v0.1.0`, so
 shipping the daemon never forces a republish of the engine.
 
+## `perspect-runtime` 0.1.1 — 2026-12-30 — fleet-cell 0.2, CI green, positioning docs
+
+Patch release; no runtime behavior change.
+
+- **`fleet-cell` `^0.1.1` → `^0.2`.** 0.2.0 is strictly additive per its own
+  CHANGELOG (persisted `cell_kind`, canonical `--cell`, exact `command_argv`),
+  and every signature this crate calls was diffed side by side against both
+  versions' sources — `tape::append_record`, `tape::verify_tape`,
+  `tape::read_last`, `cell::now_ts_token`, `sha256::sha256_hex`, `json::Value`
+  — unchanged. The runtime builds its own `measurement` and never touches the
+  ingest/envelope path, so the tape bytes it writes are identical; the full
+  gate re-ran green on 0.2.0 (110 tests, E6.0 acceptance bit-exact, tape
+  chain verify).
+- Carries the doc-string fix that landed after the 0.1.0 publish (`f13cb8c`:
+  exit 3 = every poll refused), closing the main-vs-registry gap.
+- Repo-wide, riding the same ship: `cargo fmt` applied across engine/lab/tests
+  (formatting only — E6 numbers untouched), and CI is green without touching
+  published API or frozen semantics: `digest::Render` keeps `report: Report`
+  unboxed (boxing would break 0.2.0's public surface — documented
+  `#[allow(clippy::large_enum_variant)]`), `tap::cell_of` keeps its
+  frozen-module signature (`#[allow(clippy::too_many_arguments)]`), plus two
+  mechanical fixes clippy unmasked once the engine compiled (`needless_borrow`
+  in the lab demo, `clone_on_copy` in an engine test). `RESULTS-E6.md`
+  regenerated: the only diff was its provenance footer's test count.
+- Docs: **Prior art & positioning** from the 2026-12-30 prior-art scan — root
+  README (novelty statement, top-5 neighbors with PARTIAL/ESTABLISHED verdicts
+  and per-neighbor deltas, the `perspective-dev/perspective` disambiguation,
+  the `hlc-kit` drift-quarantine inversion), `crates/perspect`, and this
+  crate's README (the daemon as I3-at-runtime: stamp/refuse on a measured
+  verdict, thermal-guard refusals as tape data).
+
 ## `perspect-runtime` 0.1.0 — 2026-12-30 — the daemon
 
 The runtime item of `perspect-engine-design.md` §6 and the

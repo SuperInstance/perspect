@@ -5,7 +5,7 @@
 [package]
 name = "perspect-runtime"
 description = "The perspect runtime: tail ground-truth streams, append united ticks to a hash-chained tape, serve shaped taps, and render frames only for present observers."
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -28,4 +28,8 @@ perspect = { path = "../perspect", version = "0.2.0" }
 # `unoq-witness/tape.py` (sha256 chain, genesis = 64 zeros, Python-repr
 # number parity) plus its verifier. Depending on it beats reimplementing the
 # chain here, and the tape stays cross-readable by the Python tools.
-fleet-cell = "0.1.1"
+# 0.2.0 is strictly additive (its CHANGELOG: every 0.1 public API signature
+# unchanged — verified side by side for every symbol this crate calls), and
+# this runtime builds its own `measurement`, so the tape bytes it writes are
+# identical on either version; ^0.2 just stops resolving the older line.
+fleet-cell = "0.2"

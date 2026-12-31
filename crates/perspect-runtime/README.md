@@ -210,7 +210,7 @@ crates/perspect-runtime
   tests/runtime.rs integration: tails, chain, presence, gate, CLI exit codes
 ```
 
-## Deliberate limits of 0.1.0
+## Deliberate limits of 0.1
 
 * **No async, no threads.** A daemon that wakes every few seconds to read a
   snapshot does not need an executor; `perspect` 0.2's own rule was no async
@@ -234,7 +234,7 @@ crates/perspect-runtime
 
 `perspect-engine-design.md` §3 (the five modules), §6 (this crate's roadmap
 item), §7 (the engine spike that landed `tick`/`tap`/`digest`). Tape format:
-`fleet-cell` 0.1.1 and `unoq-witness/tape.py`. Real stream provenance:
+`fleet-cell` 0.2 and `unoq-witness/tape.py`. Real stream provenance:
 `~/fleet-handoff/data/grid-poc-2026-12-30/samples/`.
 
 ## License
