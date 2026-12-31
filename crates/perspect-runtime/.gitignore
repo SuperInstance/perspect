@@ -1,0 +1,5 @@
+# demo output: running example/runtime.conf writes these next to itself
+/example/tape/
+/example/out/
+/example/presence/
+/example/runtime.pid

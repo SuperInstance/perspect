@@ -3,6 +3,12 @@
 version = 3
 
 [[package]]
+name = "fleet-cell"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32c086eaf4c4edb7da1bd0aaa09b66c8d8da94fb66e0d58e3b76bb6c18a548fd"
+
+[[package]]
 name = "perspect"
 version = "0.2.0"
 
@@ -12,6 +18,14 @@ version = "0.2.0"
 dependencies = [
  "perspect",
  "spasim",
+]
+
+[[package]]
+name = "perspect-runtime"
+version = "0.1.0"
+dependencies = [
+ "fleet-cell",
+ "perspect",
 ]
 
 [[package]]
