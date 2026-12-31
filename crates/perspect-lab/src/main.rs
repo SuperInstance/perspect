@@ -10,7 +10,20 @@
 //! perspect-lab fields      E6.2: the battery on a family of real probes
 //! perspect-lab geometry    E6.3: the geometry law, measured
 //! perspect-lab sheet       the contact sheet (out/contact-sheet.ppm)
-//! perspect-lab digest      a stable digest of the whole pipeline
+//! ```
+//!
+//! The 0.2 engine demos (`perspect::tick` / `tap` / `digest`) on real fleet
+//! streams — each prints its gate verdict, no ungraded renders anywhere:
+//!
+//! ```text
+//! perspect-lab digest [samples-dir [rail]]  one real box-state stream, three
+//!                                           perspectives, one absent observer
+//! perspect-lab players                      one spasim tick, three panel
+//!                                           geometries, per-player verdicts
+//! perspect-lab tick [results.jsonl]         experiment #8's measured clocks,
+//!                                           united live
+//! perspect-lab pipeline-digest              a stable digest of the whole
+//!                                           pipeline (was `digest` in 0.1)
 //! ```
 
 use std::path::Path;
@@ -28,19 +41,26 @@ use perspect_lab::{e5_field, field_of, pipeline_digest};
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
+    let arg2 = std::env::args().nth(2);
+    let arg3 = std::env::args().nth(3);
     let out = match arg.as_str() {
         "e5" => Some(cmd_e5()),
         "noise-sweep" => Some(cmd_noise_sweep()),
         "fields" => Some(cmd_fields()),
         "geometry" => Some(cmd_geometry()),
         "sheet" => cmd_sheet(),
-        "digest" => Some(format!("pipeline digest: {:016x}\n", pipeline_digest())),
+        "digest" => Some(perspect_lab::engine::demo_digest(arg2.as_deref(), arg3.as_deref())),
+        "players" => Some(perspect_lab::engine::demo_players()),
+        "tick" => Some(perspect_lab::engine::demo_tick(arg2.as_deref())),
+        "pipeline-digest" => Some(format!("pipeline digest: {:016x}\n", pipeline_digest())),
         _ => None,
     };
     match out {
         Some(text) => print!("{text}"),
         None => {
-            eprintln!("usage: perspect-lab <e5|noise-sweep|fields|geometry|sheet|digest>");
+            eprintln!(
+                "usage: perspect-lab <e5|noise-sweep|fields|geometry|sheet|digest|players|tick|pipeline-digest>"
+            );
             std::process::exit(2);
         }
     }

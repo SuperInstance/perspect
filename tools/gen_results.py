@@ -101,7 +101,8 @@ FOOTER = """
 
 ```
 python3 tools/gen_results.py          # regenerates this file
-cargo test                            # 54 tests, including the E5 acceptance
+cargo test                            # 78 tests, including the E5 acceptance
+                                      # and the engine spike T1-T4
 cargo run --release -p perspect-lab -- sheet   # writes out/contact-sheet.ppm
 ```
 

@@ -1,6 +1,7 @@
 //! `perspect-lab` library surface — the probes and the pipeline the binary
 //! and the acceptance tests share.
 
+pub mod engine;
 pub mod probe;
 
 use perspect::field::Sample;
