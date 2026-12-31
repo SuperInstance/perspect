@@ -40,14 +40,19 @@ instrument — three invariants:
   a `Digest::pull` materialises rides its battery report, and a site whose
   presence handle is closed materialises zero frames.
 
-The workspace now has a third crate: **`perspect-runtime` 0.2.0** is the daemon
+The workspace now has a third crate: **`perspect-runtime` 0.3.0** is the daemon
 that connects this engine to live ground-truth streams — it tails `box-state`
 and JSON-lines sources (restart-safe: persisted tail offsets with rotation
 checks), appends united ticks to a hash-chained tape (O(1) cached-head
 appends), and writes frames only for observers whose presence file is fresh.
 A `touch STOP` halts a run cleanly — std signals need a dependency, so the
-family's STOP-file convention stands in. Versioned on its own
-(`runtime-v0.2.0`), so the engine stays at 0.2.0. See
+family's STOP-file convention stands in. Its 0.3.0 (tag `runtime-v0.3.0`)
+drinks from the new engine, opt-in and byte-compatible for every 0.2 config:
+jsonl tails carry a live `tick::Watermark` and an `allowed_lateness` arrival
+gate (past-stamped records refused-at-the-door with a tape metric — the
+−474.7 d shape, handled), and `risk_fields = on` sites publish the engine's
+per-frame `FrameRisk` beside the unchanged verdict. `perspect-lab` 0.3.0 (tag
+`lab-v0.3.0`) ships the three new-channel demos. See
 `crates/perspect-runtime/README.md`.
 
 Ground-truth streams are tapped on demand — the `TapShape` (window, stride,
@@ -187,7 +192,7 @@ an index* — and a perspective worth holding is one measured to be legible.
 The library has no dependencies; the lab drives the real `spasim` universe.
 
 ```console
-$ cargo test                                   # 145 tests (0.3): engine 85 incl. E5 acceptance, T1–T4b + golden_watch, lab 12, runtime 45
+$ cargo test                                   # 156 tests (0.3 family): engine 86 incl. E5 acceptance, T1–T4b + golden_watch, lab 16, runtime 54
 $ cargo run --release -p perspect-lab -- e5     # the E5 reproduction
 $ cargo run --release -p perspect-lab -- noise-sweep
 $ cargo run --release -p perspect-lab -- fields
@@ -197,6 +202,11 @@ $ cargo run --release -p perspect-lab -- digest   # engine demo: one real fleet 
 $                                                 # 3 perspectives, 1 absent observer
 $ cargo run --release -p perspect-lab -- players  # engine demo: one tick, three geometries
 $ cargo run --release -p perspect-lab -- tick     # engine demo: exp #8 clocks, united live
+$ cargo run --release -p perspect-lab -- absent    # 0.3 demo: the fleet tape goes quiet —
+$                                                  # support/staleness/absent, honestly drawn
+$ cargo run --release -p perspect-lab -- risk      # 0.3 demo: FrameRisk catches the fold
+$                                                  # the channel gate passes as legible
+$ cargo run --release -p perspect-lab -- watermark # 0.3 demo: the −474.7 d record, refused
 $ cargo run --release -p perspect-runtime -- check --config crates/perspect-runtime/example/runtime.conf
 $                                                 # the daemon: validate the plan, probe every stream
 $ cargo run --release -p perspect-runtime -- run   --config crates/perspect-runtime/example/runtime.conf --cycles 3
@@ -300,7 +310,8 @@ crates/perspect        the library — zero dependencies, no unsafe
   digest     digestion table: addresses, perspectives, lazy gated renders (0.2, [design])
 crates/perspect-lab    the experiments — depends on spasim 0.5.0 (the E5 field source)
   probe      E5's ring, ported line-for-line + twin-rings, scatter, duel
-  engine     the 0.2 engine demos on real fleet streams (digest/players/tick)
+  engine     the engine demos on real fleet streams (digest/players/tick; 0.3:
+             absent/risk/watermark on the support/FrameRisk/watermark channels)
   main       the E6.x experiment subcommands
 crates/perspect-runtime the daemon (0.2.0, own version) — depends on perspect + fleet-cell
   source     the Source trait, the one shared record mapping (level/slot/delta,
@@ -412,6 +423,10 @@ Two clarifications the same scan surfaced:
       tick tape → shaped taps → present observers only, with a live `box-state`
       adapter, two real overnight production runs, restart-safe tails and a
       clean STOP-file halt
+- [x] The 0.3 follow-on train: perspect-runtime 0.3.0 (watermark-as-now at the
+      tail + `allowed_lateness` gate + opt-in `risk_fields` FrameRisk surface —
+      0.2 configs byte-identical) and perspect-lab 0.3.0 (absent/risk/watermark
+      demos on the fleet tape, the real rail, and exp #8's measured clocks)
 - [ ] A battlefield probe (phasors, damage, planetary economy) — real stress for the sampler
 - [ ] Grading wire encodings (csfl-sync recipes, plato-tile-encoder tiles) — the same battery, byte budgets instead of pixel budgets
 - [ ] A `lens` mode: search the encoding gene family for the max-legible encoding under a given budget

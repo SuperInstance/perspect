@@ -25,6 +25,24 @@
 //! perspect-lab pipeline-digest              a stable digest of the whole
 //!                                           pipeline (was `digest` in 0.1)
 //! ```
+//!
+//! The 0.3 demos ride the new channels, same law (real data, every render
+//! graded, the honesty stated beside the number):
+//!
+//! ```text
+//! perspect-lab absent [fleet-tape]          the heartbeat goes quiet: the
+//!                                           fleet-state tape's own 10312 s
+//!                                           silence, rendered with the
+//!                                           explicit absent symbol (E2/A6)
+//! perspect-lab risk [samples-dir]           FrameRisk catches the aliased,
+//!                                           folded field the channel gate
+//!                                           passed as good as the data
+//!                                           (E1/A5, real VDD_GPU idle)
+//! perspect-lab watermark                    the −474.7 d record refused at
+//!                                           the closed line: watermark-as-
+//!                                           now + tap_governed on exp #8's
+//!                                           measured clocks (B1/A3)
+//! ```
 
 use std::path::Path;
 
@@ -55,6 +73,9 @@ fn main() {
         )),
         "players" => Some(perspect_lab::engine::demo_players()),
         "tick" => Some(perspect_lab::engine::demo_tick(arg2.as_deref())),
+        "absent" => Some(perspect_lab::engine::demo_absent(arg2.as_deref())),
+        "risk" => Some(perspect_lab::engine::demo_risk(arg2.as_deref())),
+        "watermark" => Some(perspect_lab::engine::demo_watermark()),
         "pipeline-digest" => Some(format!("pipeline digest: {:016x}\n", pipeline_digest())),
         _ => None,
     };
@@ -62,7 +83,7 @@ fn main() {
         Some(text) => print!("{text}"),
         None => {
             eprintln!(
-                "usage: perspect-lab <e5|noise-sweep|fields|geometry|sheet|digest|players|tick|pipeline-digest>"
+                "usage: perspect-lab <e5|noise-sweep|fields|geometry|sheet|digest|players|tick|absent|risk|watermark|pipeline-digest>"
             );
             std::process::exit(2);
         }

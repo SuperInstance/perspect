@@ -670,6 +670,816 @@ pub fn demo_tick(results_arg: Option<&str>) -> String {
     tick_report(results_arg.map(Path::new))
 }
 
+// ==================================================== 0.3 demos: data honesty ---
+
+/// The fleet-state tape's prefix the `absent` demo pins its stream to:
+/// records with `seq <= FLEET_TAPE_PREFIX`. The pin lands on
+/// `registry.perspect-030` — the core 0.3.0 release-claim cell — so the
+/// stream this demo reads literally ends where the engine version it
+/// demonstrates shipped. The hash chain cannot be rewritten, so the pinned
+/// prefix is stable forever: the demo stays deterministic while the fleet
+/// keeps appending past it (for this field, the stream stopped at seq 98 —
+/// which is exactly the case the demo is about).
+pub const FLEET_TAPE_PREFIX: u64 = 98;
+
+/// One fleet-state tape cell, as the `absent` demo reads it: the envelope
+/// tail carries the record's own count and clock — the same honest mapping
+/// the live dashboard's `fleetstate` source declares (`ts_key = ts`,
+/// field = `seq`): the numeric truth a fleet tape carries is "how many
+/// witnessed events, when".
+#[derive(Debug, Clone, Copy)]
+pub struct FleetTick {
+    /// The chain position (the fleet's record count, `[real]`).
+    pub seq: u64,
+    /// The envelope's unix seconds (HLC-merged, `[real]`).
+    pub ts: f64,
+}
+
+/// The COMPLETE pinned prefix `[real]` — all 99 `ts` values of
+/// `~/fleet-handoff/fleet-state/state.tape.jsonl` records seq 0..98
+/// (Dec 30-31 2026, chain-verified, sorted). The WHOLE prefix, not an
+/// excerpt, is embedded deliberately: a sampled excerpt would invent gaps
+/// between its own members and falsify the demo's headline (the 10 312 s
+/// overnight silence is a property of the real stream, not of the
+/// sampling). `seq` is the array index — the prefix is exactly
+/// seq 0..=98. Used when the tape path is not readable (a crates.io
+/// checkout); a test pins every value against the live tape when present.
+pub const EMBEDDED_FLEET_PREFIX_TS: [f64; 99] = [
+    1798690872.053629,
+    1798690872.956409,
+    1798690873.852619,
+    1798690874.193534,
+    1798690874.691337,
+    1798690875.624588,
+    1798690876.58382,
+    1798690877.168863,
+    1798690877.801174,
+    1798690878.875947,
+    1798690879.406649,
+    1798690879.826926,
+    1798690880.379435,
+    1798690880.968506,
+    1798690881.662444,
+    1798690882.216021,
+    1798691010.407633,
+    1798691010.410507,
+    1798691010.414253,
+    1798691010.417381,
+    1798691905.475595,
+    1798691905.479345,
+    1798692358.892369,
+    1798692784.220156,
+    1798693075.088444,
+    1798693108.659776,
+    1798693738.471799,
+    1798693898.196178,
+    1798694807.04172,
+    1798695541.250431,
+    1798696668.457028,
+    1798697724.83986,
+    1798698921.850905,
+    1798699903.413675,
+    1798699969.254398,
+    1798701319.149753,
+    1798702698.424486,
+    1798703198.80581,
+    1798703598.321791,
+    1798704086.601604,
+    1798705252.280564,
+    1798706639.774216,
+    1798707262.516097,
+    1798707531.614164,
+    1798708511.598469,
+    1798708727.181295,
+    1798709701.070204,
+    1798709901.355581,
+    1798710102.50346,
+    1798710855.08833,
+    1798711220.208681,
+    1798711227.985888,
+    1798711230.833987,
+    1798711288.338416,
+    1798711311.840127,
+    1798711860.89747,
+    1798712172.926281,
+    1798713978.570596,
+    1798714380.196118,
+    1798715029.209144,
+    1798716191.748783,
+    1798716235.874568,
+    1798716249.309169,
+    1798716422.097734,
+    1798717073.241543,
+    1798717248.099534,
+    1798717811.66154,
+    1798719628.817451,
+    1798719628.825541,
+    1798719628.833185,
+    1798719859.609786,
+    1798719875.438338,
+    1798720590.080336,
+    1798720590.084666,
+    1798720654.809189,
+    1798721257.506214,
+    1798721257.511597,
+    1798721484.490799,
+    1798721484.495296,
+    1798721484.499159,
+    1798723531.94489,
+    1798723762.915572,
+    1798724325.913534,
+    1798724325.919431,
+    1798724416.358504,
+    1798725223.545195,
+    1798726544.709158,
+    1798726544.714183,
+    1798726653.624039,
+    1798736965.900573,
+    1798737384.73806,
+    1798737996.100383,
+    1798738084.255106,
+    1798738578.935006,
+    1798738693.259433,
+    1798739191.493505,
+    1798739191.630838,
+    1798740236.9995,
+    1798740400.755324,
+];
+
+/// The embedded prefix as cells (seq = index by construction of the tape).
+fn embedded_prefix_cells() -> Vec<FleetTick> {
+    EMBEDDED_FLEET_PREFIX_TS
+        .iter()
+        .enumerate()
+        .map(|(i, &ts)| FleetTick { seq: i as u64, ts })
+        .collect()
+}
+
+/// Read the pinned prefix of a fleet-state tape: from each envelope's TAIL
+/// (the canonical block fleet-cell writes: `"prev_hash":"<64 hex>",
+/// "seq":N,"sha256":"<64 hex>","ts":T}`) take `seq` and `ts`. The tail is
+/// the last thing on the line, so payload text that mentions `seq` or
+/// `ts` cannot be mistaken for the envelope fields. Stops at the pin.
+pub fn load_fleet_tape_prefix(path: &Path, pin: u64) -> Option<Vec<FleetTick>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let at = line.rfind("\"prev_hash\":\"")?;
+        let tail = &line[at + "\"prev_hash\":\"".len()..];
+        if tail.len() < 64 || !tail[..64].bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let rest = tail.get(64 + 1..)?;
+        let seq_at = rest.find("\"seq\":")? + "\"seq\":".len();
+        let (seq, after_seq) = scan_number(rest, seq_at)?;
+        let rest = &rest[after_seq..];
+        let ts_at = rest.find("\"ts\":")? + "\"ts\":".len();
+        let (ts, _) = scan_number(rest, ts_at)?;
+        let seq = seq as u64;
+        if seq > pin {
+            break;
+        }
+        out.push(FleetTick { seq, ts });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// What the `absent` demo measured — returned so tests can pin the finding
+/// without parsing markdown.
+#[derive(Debug)]
+pub struct AbsentStats {
+    /// Prefix cells the stream actually carried.
+    pub cells: usize,
+    /// The largest in-prefix silence, seconds `[real]`.
+    pub gap_seconds: u64,
+    /// The gate's channel verdict for a field that measured NOTHING —
+    /// the E2/A6 shape: "trivially fine" as 0.2 would have called it.
+    pub quiet_verdict: String,
+    /// True when FrameRisk refuses to read that empty field as a
+    /// measurement (`silent()` — the whole point).
+    pub quiet_silent: bool,
+    /// Smallest per-cell support over the prefix field (record counts —
+    /// the e-value `n`s 0.2 divided away).
+    pub dense_min_support: u32,
+    /// The oldest freshest record among measured cells, seconds.
+    pub dense_max_staleness: Option<u64>,
+    /// Whether the live tape was readable (vs the embedded excerpt).
+    pub from_tape: bool,
+}
+
+/// The demo the M4 review demanded (E2/A6): a stream that STOPS, rendered
+/// honestly. The source is the fleet-state tape itself — its own largest
+/// in-prefix silence is a real 10312 s overnight quiet, and the pinned
+/// prefix ends cold at the perspect-0.3.0 release cell. 0.2 could not
+/// represent any of this: an empty window graded "trivially fine". 0.3's
+/// `Field` carries support/staleness/absent and `FrameRisk` refuses the
+/// reading; this demo shows both panels and says which one is the lie.
+pub fn absent_report(tape_arg: Option<&Path>) -> (String, AbsentStats) {
+    let mut s = String::new();
+    s.push_str("### Engine demo: absent — the heartbeat goes quiet (real fleet tape)\n\n");
+    let (cells, source) = match tape_arg {
+        Some(p) => match load_fleet_tape_prefix(p, FLEET_TAPE_PREFIX) {
+            Some(c) => (c, format!("{p:?} [real]")),
+            None => (
+                embedded_prefix_cells(),
+                "[fallback — the tape path was not readable] embedded copy of the SAME full \
+prefix (all 99 values, provenance in crates/perspect-lab/src/engine.rs)"
+                    .to_string(),
+            ),
+        },
+        None => {
+            let p = std::path::Path::new(&std::env::var("HOME").unwrap_or_default())
+                .join("fleet-handoff/fleet-state/state.tape.jsonl");
+            match load_fleet_tape_prefix(&p, FLEET_TAPE_PREFIX) {
+                Some(c) => (c, format!("{} [real]", p.display())),
+                None => (
+                    embedded_prefix_cells(),
+                    format!(
+                        "[fallback — {} not readable] embedded copy of the SAME full prefix \
+(all 99 values, provenance in crates/perspect-lab/src/engine.rs)",
+                        p.display()
+                    ),
+                ),
+            }
+        }
+    };
+    let from_tape = source.contains("[real]");
+    let ts0 = cells[0].ts;
+    let records: Vec<TimestampedRecord> = cells
+        .iter()
+        .map(|c| {
+            TimestampedRecord::new(
+                (c.ts - ts0).round().max(0.0) as u64,
+                c.seq as f64,
+                0.0,
+                1.0,
+                0.0,
+            )
+        })
+        .collect();
+    let t_last = records.last().map(|r| r.t).unwrap_or(0);
+    // The real silences: largest gap between consecutive prefix cells.
+    let mut gap_seconds = 0u64;
+    let mut gap_at: (u64, u64) = (0, 0);
+    for w in records.windows(2) {
+        let g = w[1].t.saturating_sub(w[0].t);
+        if g > gap_seconds {
+            gap_seconds = g;
+            gap_at = (w[0].t, w[1].t);
+        }
+    }
+    let seq_max = records.last().map(|r| r.x as u64).unwrap_or(1);
+    let domain = (0.0, -1.0, seq_max as f64 * 1.1 + 1.0, 1.0);
+    let layout = Layout::e5();
+    let grid = layout.grid;
+
+    s.push_str(&format!(
+        "stream: {source} — {} pinned cells, seq {}..{}, t 0..{t_last} s of a \
+{:.1} h span; largest in-prefix silence {gap_seconds} s (~{:.1} h, `[real]` — the fleet \
+overnight). Mapping (honest, the dashboard's own `fleetstate` rule): t = seconds since \
+the first prefix cell, x = the chain `seq` (the witnessed-event count), y = 0, vx = +1 \
+per cell. The demo PINS at seq {FLEET_TAPE_PREFIX} (`registry.perspect-030`): beyond the \
+pin the stream is stopped for this field — by construction, honestly. `[real]` data, `[design]` mapping.\n\n",
+        cells.len(),
+        cells[0].seq,
+        seq_max,
+        t_last as f64 / 3600.0,
+        gap_seconds as f64 / 3600.0,
+    ));
+
+    // (1) the dense read: support/staleness/absent over the whole prefix.
+    let shape_dense =
+        TapShape::new(t_last + 1, t_last + 1, Reduction::Quartile).with_domain(domain);
+    let f_dense = perspect::tap::tap(&records, &shape_dense, &grid);
+    let report_dense = perspect::grade::evaluate(
+        &perspect::encode::Hatch2x2,
+        &f_dense.labels,
+        &layout,
+        &perspect::grade::GradeOptions::default(),
+    );
+    let risk_dense = perspect::grade::FrameRisk::assess(&report_dense, &f_dense, &shape_dense);
+    let dense_verdict = report_dense.verdict.to_string();
+    let dense_state = format!("{:?}", risk_dense.frame_state());
+    let dense_stale = risk_dense
+        .max_staleness
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".into());
+    s.push_str(&format!(
+        "prefix tap (window {} = whole span, quartile): verdict {dense_verdict} (the CHANNEL), \
+FrameRisk: state {dense_state}, absent {:.3}, min-support {}, max-staleness {dense_stale} s, \
+alias-fold {:.3}.\n\n",
+        t_last + 1,
+        risk_dense.absent_fraction,
+        risk_dense.min_support,
+        risk_dense.alias_fold_fraction,
+    ));
+    s.push_str("Per-cell honesty channels (support / staleness s / A=absent) — the e-value `n`s are BACK, and the cells the stream left behind carry their AGE:\n\n```");
+    for row in 0..grid.rows {
+        let mut line = String::new();
+        for col in 0..grid.cols {
+            let i = grid.index(col, row);
+            if f_dense.absent[i] {
+                line.push_str("   ·    A  | ");
+            } else {
+                line.push_str(&format!(
+                    " {:>3} {:>6}   | ",
+                    f_dense.support[i],
+                    f_dense.staleness[i].unwrap_or(0)
+                ));
+            }
+        }
+        s.push_str(&format!("\n{line}"));
+    }
+    s.push_str("\n```\n\n");
+
+    // (2) the quiet window: a tap strictly INSIDE the largest REAL silence —
+    // a retention window that slid past the last heartbeat and has heard
+    // nothing since. In 0.2 its all-zero field graded "trivially fine" on
+    // the channel battery.
+    let quiet_len = gap_seconds.saturating_sub(2).max(2);
+    let shape_quiet = TapShape::new(quiet_len, quiet_len, Reduction::Quartile).with_domain(domain);
+    let inside: Vec<TimestampedRecord> = records
+        .iter()
+        .filter(|r| r.t > gap_at.0 && r.t < gap_at.0 + quiet_len)
+        .copied()
+        .collect();
+    let f_quiet = perspect::tap::tap(&inside, &shape_quiet, &grid);
+    let rq = perspect::grade::evaluate(
+        &perspect::encode::Hatch2x2,
+        &f_quiet.labels,
+        &layout,
+        &perspect::grade::GradeOptions::default(),
+    );
+    let risk_q = perspect::grade::FrameRisk::assess(&rq, &f_quiet, &shape_quiet);
+    let quiet_verdict = rq.verdict.to_string();
+    let quiet_silent = risk_q.silent();
+    s.push_str(&format!(
+        "quiet tap over the {} s silence (window {} = the gap, same shape family):\n",
+        gap_seconds, quiet_len
+    ));
+    s.push_str(&format!(
+        "  records inside the window: {} — ALL CELLS ABSENT ({} of {})\n",
+        inside.len(),
+        f_quiet.absent_count(),
+        f_quiet.cells()
+    ));
+    s.push_str(&format!(
+        "  the 0.2 gate alone would report: verdict {} — that is E2/A6: the empty field \"grades trivially fine\" because the battery measures the CHANNEL.\n",
+        quiet_verdict
+    ));
+    s.push_str(&format!(
+        "  FrameRisk 0.3: silent = {quiet_silent}, state {:?}, min-support {}, absent {:.3} — the empty window REFUSES to be read as \"still\". An absent symbol, not an empty excuse.\n\n",
+        risk_q.frame_state(),
+        risk_q.min_support,
+        risk_q.absent_fraction,
+    ));
+    // The two panels: the 0.2 lie (a plausible hatch2x2 render of nothing)
+    // beside the honest absent-symbol grid.
+    let frames = perspect::encode::CellEncoding::render(
+        &perspect::encode::Hatch2x2,
+        &f_quiet.labels,
+        &layout,
+    );
+    s.push_str("What 0.2 would have drawn over the quiet (all-zero labels render as a *plausible* panel):\n\n```");
+    s.push_str(&perspect::sheet::ascii_panel(&frames[0]));
+    s.push_str("```\n\nWhat the field honestly says (· = absent, ▲ = support present):\n\n```");
+    for row in 0..grid.rows {
+        let mut line = String::new();
+        for col in 0..grid.cols {
+            let i = grid.index(col, row);
+            line.push_str(if f_quiet.absent[i] { " · " } else { " ▲ " });
+        }
+        s.push_str(&format!("\n{line}"));
+    }
+    s.push_str("\n```\n\n");
+    s.push_str(
+        "The heartbeat-goes-quiet case the M4 review named UNREPRESENTABLE in 0.2 (E2/A6) now \
+has a symbol, a count, and a refusal. The same channels ride the dense field above: support is \
+per-cell record counts, staleness is seconds since each cell's freshest record — cells the \
+stream left hours behind say so. The dashboard's verdict vocabulary is untouched: FrameRisk is \
+a companion, never a redefinition.\n",
+    );
+    (
+        s,
+        AbsentStats {
+            cells: cells.len(),
+            gap_seconds,
+            quiet_verdict,
+            quiet_silent,
+            dense_min_support: risk_dense.min_support,
+            dense_max_staleness: risk_dense.max_staleness,
+            from_tape,
+        },
+    )
+}
+
+/// `perspect-lab absent [fleet-tape-path]`.
+pub fn demo_absent(path_arg: Option<&str>) -> String {
+    absent_report(path_arg.map(Path::new)).0
+}
+
+// ------------------------------------------------------------- frame risk ---
+
+/// What the `risk` demo measured.
+#[derive(Debug)]
+pub struct RiskStats {
+    /// Verdict the channel battery gives the FINE tap.
+    pub fine_verdict: String,
+    /// ... and the COARSE (folding) tap — identical, because the gate
+    /// certifies the channel, not the data (E1/A5).
+    pub coarse_verdict: String,
+    /// Alias-fold fraction, fine stride.
+    pub fine_fold: f64,
+    /// Alias-fold fraction, coarse stride (the caught one).
+    pub coarse_fold: f64,
+    /// Cells whose direction label moved when the stride folded (the
+    /// readings differ; the verdicts do not).
+    pub moved_labels: usize,
+    /// Per-cell support floors (fine vs coarse): sample sizes survive now.
+    pub fine_min_support: u32,
+    pub coarse_min_support: u32,
+    /// The engine's alias caution on the coarse frame.
+    pub coarse_warn: bool,
+}
+
+/// The E1/A5 finding, demonstrated on a real stream: a sub-stride signal
+/// (the Thor's VDD_GPU idle plateau OSCILLATES at ~0.4 W on the 30 s
+/// cadence) folds silently into a coarse bucket. Both fields grade on the
+/// same channel battery — same verdict word — but `FrameRisk` now carries
+/// the evidence the 0.2 gate had no channel for: fold depth and the
+/// support floor, per cell. Real data: the grid-poc `box-state/v1` series
+/// (falls back to the embedded excerpt of the same stream).
+pub fn risk_report(dir_arg: Option<&str>) -> (String, RiskStats) {
+    let rail = "VDD_GPU";
+    let default_dir = home_data("grid-poc-2026-12-30/samples");
+    let dir = dir_arg.map(PathBuf::from).unwrap_or(default_dir);
+    let (samples, source) = match load_box_samples(&dir) {
+        Ok(s) => (s, format!("{} [real]", dir.display())),
+        Err(_) => (
+            embedded_samples(),
+            "[fallback] embedded 13-sample excerpt of the same real grid-poc stream".to_string(),
+        ),
+    };
+    let records = rail_records(&samples, rail).expect("the rail is carried by its own samples");
+    let max_w = records.iter().map(|r| r.x).fold(0.0f64, f64::max);
+    let mut dts: Vec<u64> = records
+        .windows(2)
+        .map(|w| w[1].t.saturating_sub(w[0].t))
+        .filter(|d| *d > 0)
+        .collect();
+    dts.sort_unstable();
+    let dt = if dts.is_empty() {
+        1
+    } else {
+        dts[dts.len() / 2]
+    }
+    .max(1);
+    let domain = (0.0, -1.0, (max_w * 1.1).max(1.0), 1.0);
+    let layout = Layout::e5();
+    let grid = layout.grid;
+
+    // Fine: one bucket per producer interval — no folding possible at the
+    // stream's own cadence. Coarse: 4 intervals per bucket — the classic
+    // "the tap is slower than the signal" case, and the signal here is the
+    // REAL idle oscillation of the rail.
+    // TUMBLING buckets (window = stride): the fine tap gives every bucket
+    // the stream's own rhythm (~1 record), the coarse tap folds 4 records
+    // into each bucket vector — the sub-stride phase the E1/A5 shape loses.
+    let fine = TapShape::new(dt, dt, Reduction::Mean).with_domain(domain);
+    let coarse = TapShape::new(4 * dt, 4 * dt, Reduction::Mean).with_domain(domain);
+    let f_fine = perspect::tap::tap(&records, &fine, &grid);
+    let f_coarse = perspect::tap::tap(&records, &coarse, &grid);
+    let opts = perspect::grade::GradeOptions::default();
+    let r_fine =
+        perspect::grade::evaluate(&perspect::encode::Hatch2x2, &f_fine.labels, &layout, &opts);
+    let r_coarse = perspect::grade::evaluate(
+        &perspect::encode::Hatch2x2,
+        &f_coarse.labels,
+        &layout,
+        &opts,
+    );
+    let risk_fine = perspect::grade::FrameRisk::assess(&r_fine, &f_fine, &fine);
+    let risk_coarse = perspect::grade::FrameRisk::assess(&r_coarse, &f_coarse, &coarse);
+    // Where the fold actually moved the reading: per-cell direction or
+    // magnitude differing bit-for-bit, and the mean |velocity| over the
+    // supported cells (the heartbeat's amplitude, folded away or not).
+    let moved = (0..grid.cells())
+        .filter(|&i| {
+            f_fine.dir[i] != f_coarse.dir[i] || f_fine.magnitude[i] != f_coarse.magnitude[i]
+        })
+        .count();
+    let supported: Vec<usize> = (0..grid.cells())
+        .filter(|&i| f_fine.support[i] > 0)
+        .collect();
+    let amp = |f: &perspect::field::Field| -> f64 {
+        if supported.is_empty() {
+            0.0
+        } else {
+            supported.iter().map(|&i| f.magnitude[i]).sum::<f64>() / supported.len() as f64
+        }
+    };
+    let amp_fine = amp(&f_fine);
+    let amp_coarse = amp(&f_coarse);
+    let cells_n = grid.cells();
+    let deep_fine = f_fine.folded.iter().max().copied().unwrap_or(0);
+    let deep_coarse = f_coarse.folded.iter().max().copied().unwrap_or(0);
+
+    let mut s = String::new();
+    s.push_str(
+        "### Engine demo: risk — the field the 0.2 gate passed as good as the data is aliased\n\n",
+    );
+    s.push_str(&format!(
+        "stream: {source} — rail `{rail}`, {} records at median dt {dt} s `[real]`. The idle \
+plateau is not flat: VDD_GPU oscillates ~0.4 W at the sampling cadence. Two taps of ONE \
+datum: stride {dt} s (the producer's own rhythm) vs stride {} s (4x, folding every bucket). `[design]` shapes, real flow.\n\n",
+        records.len(),
+        4 * dt,
+    ));
+    s.push_str(
+        "| tap | verdict (channel) | own acc | margin | min-support | alias-fold | alias-warn |\n",
+    );
+    s.push_str("|---|---|---|---|---|---|---|\n");
+    for (name, rr, risk, sup) in [
+        (
+            format!("fine  (stride {dt} s)"),
+            &r_fine,
+            &risk_fine,
+            risk_fine.min_support,
+        ),
+        (
+            format!("coarse (stride {} s)", 4 * dt),
+            &r_coarse,
+            &risk_coarse,
+            risk_coarse.min_support,
+        ),
+    ] {
+        s.push_str(&format!(
+            "| {name} | {} | {:.3} | {:.3} | {} | {:.3} | {} |\n",
+            rr.verdict,
+            rr.accuracy_own,
+            risk.margin_fraction,
+            sup,
+            risk.alias_fold_fraction,
+            risk.warn_aliasing,
+        ));
+    }
+    s.push_str(&format!(
+        "\nSAME datum, SAME encoding: the verdict words match ({}) — the channel battery is \
+blind to the fold, exactly as the M4 review scored E1/A5: a 0.2 consumer saw two good panels. \
+The DATA says otherwise: the fold MOVED the reading — {moved} of {cells_n} cells differ \
+bit-for-bit between the taps (mean |Δ| per measured cell {:.2} W fine, {:.2} W coarse: the real \
+±0.4 W heartbeat is re-quantised by whatever the 120 s buckets happened to catch), and \
+`FrameRisk` carries the evidence 0.2 had no channel for: alias-fold fraction {:.3} vs {:.3}, \
+up to {} records collapsed into one bucket vector (fine: {deep_fine}). `min-support` reads 0 on \
+both because the rail lives in two cells of a 24-cell grid — the absent cells are the SPATIAL \
+absence, honestly shown. `FrameRisk` is a detection channel: the aliasing hole now leaves \
+MEASURABLE evidence (detection, not certification — the Nyquist bound against the producer's \
+real rate stays open, as the README states).\n\n",
+        r_fine.verdict,
+        amp_fine,
+        amp_coarse,
+        risk_fine.alias_fold_fraction,
+        risk_coarse.alias_fold_fraction,
+        deep_coarse + 1,
+    ));
+    s.push_str("Frame 0, fine stride (the producer's rhythm — oscillation visible as E/W):\n\n```");
+    let ff = perspect::encode::CellEncoding::render(
+        &perspect::encode::Hatch2x2,
+        &f_fine.labels,
+        &layout,
+    );
+    s.push_str(&perspect::sheet::ascii_panel(&ff[0]));
+    s.push_str(
+        "```\n\nFrame 0, coarse stride (the collapse — same encoding, same verdict word):\n\n```",
+    );
+    let fc = perspect::encode::CellEncoding::render(
+        &perspect::encode::Hatch2x2,
+        &f_coarse.labels,
+        &layout,
+    );
+    s.push_str(&perspect::sheet::ascii_panel(&fc[0]));
+    s.push_str("```\n");
+    (
+        s,
+        RiskStats {
+            fine_verdict: r_fine.verdict.to_string(),
+            coarse_verdict: r_coarse.verdict.to_string(),
+            fine_fold: risk_fine.alias_fold_fraction,
+            coarse_fold: risk_coarse.alias_fold_fraction,
+            moved_labels: moved,
+            fine_min_support: risk_fine.min_support,
+            coarse_min_support: risk_coarse.min_support,
+            coarse_warn: risk_coarse.warn_aliasing,
+        },
+    )
+}
+
+/// `perspect-lab risk [samples-dir]`.
+pub fn demo_risk(dir_arg: Option<&str>) -> String {
+    risk_report(dir_arg).0
+}
+
+// ------------------------------------------------------------ watermark ---
+
+/// What the `watermark` demo measured.
+#[derive(Debug)]
+pub struct WatermarkStats {
+    /// True while the −474.7 d producer is ACTIVE and its ancient head is
+    /// the min — freshness pins, refusal to close. `[real]` clock.
+    pub now_pinned_at_q2: bool,
+    /// After retiring the decommissioned node, `now` is the freshest
+    /// producer MIN (= thor's head).
+    pub now_after_retire: u64,
+    /// A replayed past-stamped batch: refused at the door (`Arrived::Late`).
+    pub replay_refused: bool,
+    /// Ticks refused by `tick::admit`.
+    pub admit_refused: usize,
+    /// Records excluded by `tap_governed` with the knob at 60 s.
+    pub governed_late_dropped: u64,
+    /// The governed field equals the field over admitted records, byte for
+    /// byte — refusal is exclusion, never rewrite.
+    pub governed_equals_admitted: bool,
+    /// With the knob at `u64::MAX` (the runtime's default), every record
+    /// enters exactly as in 0.2 and zero are dropped.
+    pub ungoverned_keeps_all: bool,
+}
+
+/// The B1/A3 blocks-0.3 item, demonstrated with experiment #8's MEASURED
+/// clocks `[real]`: the −474.7 d factory-epoch node (uno-q2) against the
+/// watermark-as-now. `now` = min over ACTIVE producers; the ancient node
+/// freezes freshness while it is active; after it retires, its
+/// past-stamped arrivals are REFUSED AT THE DOOR — counted, never silently
+/// inserted. This is the −474.7 d shape the T4 proof keeps lawful in the
+/// united order and the closed windows now defend.
+pub fn watermark_report() -> (String, WatermarkStats) {
+    let mut s = String::new();
+    s.push_str("### Engine demo: watermark — the −474.7 d record cannot enter a closed window\n\n");
+    s.push_str(&format!(
+        "Clocks: experiment #8's measured offsets `[real]` (same pinned values as the tick demo: \
+`~/fleet-handoff/data/exp8-three-clock-2026-12-30/clocks_final.json`) — uno-q1 +{Q1_OFFSET_MS} ms \
+(0 s at second resolution: same second as thor, said plainly), uno-q2 {Q2_OFFSET_MS} ms = \
+−41,011,840 s = −474.67 d below thor. Stream time here is SECONDS on a demo epoch (thor's head \
+at 60,050,000 s) — the runtime's own rule: absolute unix clocks would make `tap` walk a hundred \
+million empty buckets, so the MEASURED OFFSET rides the stream, not the wall. 6 records per \
+producer at 1 000 s spacing; lateness grace 10 000 s. `[design]` policy on `[real]` offsets.\n\n",
+    ));
+    let thor_t0: i128 = 60_000_000;
+    let q2_off_s: i64 = Q2_OFFSET_MS / 1000; // −41,011,840 s = −474.67 d [real]
+    let q1_off_s: i64 = Q1_OFFSET_MS / 1000; // +343 ms -> 0 s at this resolution
+    let mk = |base: i128, x0: f64| -> Vec<TimestampedRecord> {
+        (0..6u64)
+            .map(|i| {
+                TimestampedRecord::new(
+                    (base + i as i128 * 1000) as u64,
+                    x0 + 0.1 * i as f64,
+                    0.0,
+                    0.1,
+                    0.0,
+                )
+            })
+            .collect()
+    };
+    let thor = mk(thor_t0, 13.3);
+    let q1 = mk(thor_t0 + q1_off_s as i128, 13.5);
+    let q2 = mk(thor_t0 + q2_off_s as i128, 26.0);
+
+    let mut wm = perspect::tick::Watermark::new();
+    let heads = [
+        (1u64, thor.last().unwrap().t),
+        (2, q1.last().unwrap().t),
+        (3, q2.last().unwrap().t),
+    ];
+    for (p, h) in heads {
+        wm.ack(p, h);
+    }
+    let now_pinned_at_q2 = wm.now() == Some(q2.last().unwrap().t);
+    s.push_str(&format!(
+        "all three ACTIVE: watermark now = {} — the MIN, i.e. q2's ancient head (Δ = {:.1} days vs \
+thor). Freshness is PINNED by the stalled old-epoch producer: no window closes past it. That is \
+the correct behaviour (a partition cannot be outrun); forgetting to RETIRE a decommissioned node \
+is the liveness bug to file, not this.\n",
+        wm.now().unwrap_or(0),
+        q2_off_s as f64 / 86_400.0,
+    ));
+    let retired = wm.retire(3).unwrap_or(0);
+    let now_after_retire = wm.now().unwrap_or(0);
+    s.push_str(&format!(
+        "q2 RETIRED (its last head {}): now jumps to {} = min(thor, q1) — the pin lifts when the \
+producer leaves, never while it speaks.\n",
+        retired, now_after_retire
+    ));
+    // The replay arrives AFTER retirement, stamped in the old epoch.
+    let replay = wm.ingest(3, q2.last().unwrap().t + 2000, 10_000);
+    let replay_refused = replay == perspect::tick::Arrived::Late;
+    s.push_str(&format!(
+        "replayed q2 batch (stamp {}, 2 000 s past its last head — 41,006,840 s behind the \
+closed line): ingest → {replay:?} — refused at the door, counted.\n",
+        q2.last().unwrap().t + 2000,
+    ));
+
+    // tick::admit: a batch mixing fresh and past-stamped ticks.
+    let mut ticks = Vec::new();
+    for (node, recs) in [(1u64, &thor), (2, &q1), (3, &q2)] {
+        for (i, r) in recs.iter().enumerate() {
+            ticks.push(Tick {
+                hlc: HlcStamp::now(node, r.t),
+                seq: 0,
+                state_digest: [node as u8 + i as u8; 32],
+            });
+        }
+    }
+    let admission = perspect::tick::admit(&ticks, &wm, 10_000);
+    let admit_refused = admission.refused.len();
+    let fresh_only: Vec<Tick> = ticks
+        .iter()
+        .filter(|t| t.hlc.wall_hint >= now_after_retire - 100_000)
+        .copied()
+        .collect();
+    let kept_eq_fresh = united_digest(&admission.kept) == united_digest(&fresh_only);
+    s.push_str(&format!(
+        "tick::admit over all 18 ticks (grace 10 000 s): kept {}, refused {admit_refused} — the refused \
+ones are q2's. The kept sequence's united_digest equals the digest of the fresh ticks alone: {} \
+— the −474.7 d shape never joined the sequence. Refusal is exclusion with a metric, not a \
+rewrite.\n",
+        admission.kept.len(),
+        if kept_eq_fresh { "byte-equal" } else { "NO — bug" },
+    ));
+
+    // tap_governed vs the plain tap, byte for byte.
+    let layout = Layout::e5();
+    let shape = TapShape::new(600_000, 100_000, Reduction::Mean).with_allowed_lateness(10_000);
+    let mut all = thor.clone();
+    all.extend(q1.iter().copied());
+    all.extend(q2.iter().copied());
+    let governed = perspect::tap::tap_governed(
+        &all,
+        &shape,
+        &layout.grid,
+        &wm,
+        perspect::tap::Lateness::Drop,
+    );
+    let mut admitted_only = thor.clone();
+    admitted_only.extend(q1.iter().copied());
+    let direct = perspect::tap::tap(&admitted_only, &shape, &layout.grid);
+    let governed_equals_admitted = governed.field.dir == direct.dir
+        && governed.field.magnitude == direct.magnitude
+        && governed.field.labels.dir == direct.labels.dir
+        && governed.field.labels.mag == direct.labels.mag;
+    s.push_str(&format!(
+        "tap_governed over all 18 records (shape allowed_lateness 10 000 s): late_dropped = {}, \
+now = {}, closed_at = {} — and the governed FIELD equals the field over the admitted records \
+BYTE FOR BYTE (dir/magnitude/labels): {}\n",
+        governed.late_dropped,
+        governed.now,
+        governed.closed_at,
+        if governed_equals_admitted {
+            "yes"
+        } else {
+            "NO"
+        },
+    ));
+    let ungoverned =
+        TapShape::new(600_000, 100_000, Reduction::Mean).with_allowed_lateness(u64::MAX);
+    let all_in = perspect::tap::tap_governed(
+        &all,
+        &ungoverned,
+        &layout.grid,
+        &wm,
+        perspect::tap::Lateness::Drop,
+    );
+    let plain_all = perspect::tap::tap(&all, &ungoverned, &layout.grid);
+    let ungoverned_keeps_all = all_in.late_dropped == 0
+        && all_in.field.dir == plain_all.dir
+        && all_in.field.support == plain_all.support;
+    s.push_str(&format!(
+        "the SAME stream with the knob at u64::MAX (what the 0.3 runtime DEFAULTS to): \
+late_dropped = {}, every record enters — 0.2's law, kept verbatim as a policy setting. The \
+watermark decides WHEN to close; the operator's knob decides how much history may still speak.\n",
+        all_in.late_dropped
+    ));
+    (
+        s,
+        WatermarkStats {
+            now_pinned_at_q2,
+            now_after_retire,
+            replay_refused,
+            admit_refused,
+            governed_late_dropped: governed.late_dropped,
+            governed_equals_admitted,
+            ungoverned_keeps_all,
+        },
+    )
+}
+
+/// `perspect-lab watermark`.
+pub fn demo_watermark() -> String {
+    watermark_report().0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,5 +1584,107 @@ mod tests {
             );
         }
         assert!(out.contains("the geometry law is the price list"));
+    }
+
+    // ------------------------------------------------------------ 0.3 demos ---
+
+    #[test]
+    fn absent_demo_silence_refuses_to_read_as_still() {
+        // Determinism: pinned to the embedded excerpt (the live tape may
+        // grow; the excerpt is part of the crate).
+        let dir = std::path::Path::new("/nonexistent/fleet-state.jsonl");
+        let (report, stats) = absent_report(Some(dir));
+        assert!(
+            report.contains("[fallback"),
+            "missing file must fall back: {report}"
+        );
+        assert_eq!(stats.cells, EMBEDDED_FLEET_PREFIX_TS.len());
+        assert_eq!(stats.gap_seconds, 10312, "the real overnight quiet [real]");
+        // E2/A6 demonstrated: the empty window GRADES ON THE CHANNEL
+        // (verdict exists) but FrameRisk refuses the reading.
+        assert!(!stats.quiet_verdict.is_empty());
+        assert!(stats.quiet_silent, "the all-absent field must be silent");
+        assert!(report.contains("ALL CELLS ABSENT (24 of 24)"));
+        assert!(report.contains("silent = true"));
+        // Support and staleness ride the dense field (the e-value n's are
+        // back, and stale cells carry their age).
+        assert!(report.contains("min-support"));
+        assert!(report.contains("max-staleness"));
+    }
+
+    /// The embedded excerpt can never drift from the live tape's values —
+    /// the chain prefix is immutable, so this test is stable while the
+    /// fleet keeps appending past the pin.
+    #[test]
+    fn the_embedded_tape_excerpt_matches_the_live_prefix_when_present() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = std::path::Path::new(&home).join("fleet-handoff/fleet-state/state.tape.jsonl");
+        let Some(live) = load_fleet_tape_prefix(&path, FLEET_TAPE_PREFIX) else {
+            return; // crates.io checkout: the embedded path is the demo
+        };
+        assert_eq!(
+            live.len(),
+            EMBEDDED_FLEET_PREFIX_TS.len(),
+            "the embed is the WHOLE prefix"
+        );
+        for (i, &e) in EMBEDDED_FLEET_PREFIX_TS.iter().enumerate() {
+            let hit = live
+                .iter()
+                .find(|c| c.seq == i as u64)
+                .expect("pinned seq is in the prefix");
+            assert!((hit.ts - e).abs() < 1e-4, "seq {i} drifted: {hit:?}");
+        }
+        assert_eq!(live.len() as u64, FLEET_TAPE_PREFIX + 1, "the pin is exact");
+    }
+
+    #[test]
+    fn risk_demo_folds_at_coarse_stride_while_the_verdict_holds() {
+        // The embedded excerpt of the real stream: no fleet path needed.
+        let (report, st) = risk_report(Some("/nonexistent-samples"));
+        assert!(report.contains("[fallback]"));
+        assert_eq!(
+            st.fine_verdict, st.coarse_verdict,
+            "the gate passed BOTH as it always does on the channel"
+        );
+        assert!(
+            st.fine_fold < st.coarse_fold,
+            "the coarse stride must measure MORE fold than the producer's own rhythm: {st:?}"
+        );
+        assert!(
+            st.coarse_fold > 0.0,
+            "the 4x stride must measure its own collapse"
+        );
+        assert!(st.coarse_warn);
+        assert!(
+            st.moved_labels > 0,
+            "the readings must actually differ: {st:?}"
+        );
+    }
+
+    #[test]
+    fn watermark_demo_refuses_the_past_stamped_shape() {
+        let (report, st) = watermark_report();
+        let b = watermark_report().0;
+        assert_eq!(report, b, "the demo is deterministic");
+        assert!(
+            st.now_pinned_at_q2,
+            "now = min over ACTIVE producers: the ancient head pins freshness"
+        );
+        assert!(
+            st.replay_refused,
+            "a replayed past-stamped batch is Arrived::Late"
+        );
+        assert_eq!(st.admit_refused, 6, "all six q2 ticks are refused entry");
+        assert_eq!(st.governed_late_dropped, 6, "counted, never silent");
+        assert!(
+            st.governed_equals_admitted,
+            "the governed field equals the admitted-records field byte for byte"
+        );
+        assert!(
+            st.ungoverned_keeps_all,
+            "knob at u64::MAX keeps the exact 0.2 behaviour"
+        );
+        assert!(report.contains("byte-equal"));
+        assert!(report.contains("refused at the door"));
     }
 }

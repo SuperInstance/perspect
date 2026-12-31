@@ -4,11 +4,14 @@ All notable changes to the workspace: `perspect`, `perspect-lab`, and (from
 here on) `perspect-runtime`. Dates are the fleet's. This project keeps
 additive releases: the published numbers are acceptance tests and never move.
 
-The three crates are versioned independently now. `perspect` carries its own
-`0.3.0` (tag `v0.3.0`); `perspect-lab` moves on the workspace version
-(`0.2.0`) and `perspect-runtime` stays on its own `0.2.0` (tag
-`runtime-v0.2.0`): the 0.3 engine release is additive, so the sibling
-0.3.x bumps are follow-on lane work, not collateral of this publish.
+The three crates are versioned independently now, and the 0.3 family is
+aligned: `perspect` 0.3.0 (tag `v0.3.0`), `perspect-runtime` 0.3.0 (tag
+`runtime-v0.3.0`), `perspect-lab` 0.3.0 on the workspace version (tag
+`lab-v0.3.0`). The 0.3 engine release was additive; the siblings' bumps
+rode the follow-on train the next morning — the runtime wired the watermark
+and the opt-in FrameRisk exposure, the lab shipped the three new-channel
+demos, and neither moved a byte any 0.2 golden or the live dashboard's
+verdict surface owns.
 
 ## `perspect` 0.3.0 — 2026-12-31 — the gate measures the data, not just the channel
 
@@ -123,6 +126,89 @@ the retained 0.2.0 release). Consuming the new engine APIs from the lab
 demos and the daemon watermark wiring is the 0.3.x follow-on train — NOT
 published with this release.
 
+
+## `perspect-runtime` 0.3.0 — 2026-12-31 — the daemon drinks from 0.3, quietly
+
+The follow-on lane for the 0.3 engine (triage `m4-review-triage.md`,
+release note `perspect` 0.3.0): consume the new channels WITHOUT touching
+the byte surface the fleet dashboard depends on. Every 0.2 test kept verbatim
+(the version-literal strings moved to 0.3.0, nothing else); the verdict
+vocabulary — legible / partially legible / decorative, the DECORATIVE banner,
+gate stamp/refuse, the RESULT line, renders.jsonl's existing keys — is
+byte-identical for every config that does not ask for the new keys.
+
+- **Watermark-as-now at the tail** (new, live): every jsonl tail carries a
+  `perspect::tick::Watermark` of its own stream time. The head is live
+  bookkeeping even when ungoverned — it persists with the tail in
+  `<tape>.offsets.json` (additive optional keys `watermark` + `late_dropped`:
+  0.2 documents parse as genesis-heads, 0.2 readers ignore them, a
+  governed tail's CLOSED LINE survives the restart with its position).
+- **`allowed_lateness` on jsonl sources** (conf knob, default = 0.2): with
+  `allowed_lateness = SECONDS` the tail runs the arrival gate
+  (`Watermark::ingest`, M4 review B1/A3): a record stamped further behind
+  `now` than the grace is refused at the door — counted (`late_dropped`),
+  written on the tape line (`allowed_lateness`/`watermark_now`/`late_dropped`,
+  governed mode only), kept out of the trend chain, never silently inserted.
+  Unset, every record enters exactly as in 0.2 and the measurement bytes are
+  0.2's. Honest scope: sources are single-producer today — the
+  min-over-ACTIVE-PRODUCERS definition is inert-but-correct at one member
+  and arms itself the day a tail gains a second writer; the boxstate adapter
+  needs no gate (its stream time is monotone by construction).
+- **FrameRisk exposure on the verdict path** (`risk_fields = on` per site,
+  default OFF): `renders.jsonl` lines gain an additive `risk_*` tail
+  (margin, absent fraction, max staleness, min support, alias-fold fraction,
+  alias warn, frame state, silent) and `latest.txt` gains its risk line plus
+  the SILENT-WINDOW banner when a frame measured nothing; the cycle log line
+  carries a `risk-state` token. Flag off: zero new bytes anywhere. The
+  engine's gate cache, shape-keyed memo and pin/refcount GC run underneath
+  the unchanged `Digest` calls — free at the daemon level, pinned upstream.
+- **Docs**: README grammar (both new keys), example config carries them as
+  comments; `check` reports governed tails and risk-flag sites.
+- Version `0.2.0` → `0.3.0`, tag `runtime-v0.3.0`. 54 tests
+  (was 47: 3 jsonl watermark units + 4 integration — governed/ungoverned tape
+  bytes, restart-surviving closed line, additive risk surfaces, conf
+  validation), fmt/clippy clean, workspace 152 green on the bump.
+
+## `perspect-lab` 0.3.0 — 2026-12-31 — the demos the M4 findings demanded
+
+The lab's 0.2 demos ran the engine; 0.3.0 runs the NEW channels on the same
+real fleet data, one demo per adopted fix, every finding demonstrated with
+its own numbers (deterministic: pinned excerpts, pinned offsets).
+
+- **`absent`** — the heartbeat goes quiet (E2/A6, the case 0.2 could not
+  represent): the source is the FLEET-STATE TAPE itself (`ts` + `seq`, the
+  dashboard's own honest mapping), pinned at `registry.perspect-030` — the
+  stream stops there by construction, honestly. The demo finds the tape's
+  real 10 312 s overnight silence, taps it empty, and shows both panels: the
+  all-zero field the 0.2 gate would have called **legible** beside the
+  honest absent-symbol grid (`FrameRisk::silent` = true, 24/24 absent,
+  support 0); the dense prefix field prints its per-cell support (the e-value
+  `n`s, back) and staleness (up to 46 503 s — cells the stream left behind
+  carry their age). crates.io fallback: a 14-cell excerpt of the same real
+  prefix, drift-pinned by test against the live tape.
+- **`risk`** — the aliased field the gate passed (E1/A5): the REAL grid-poc
+  `VDD_GPU` series (60 samples; embedded 13-sample fallback) — the idle
+  plateau's ~0.4 W oscillation — tapped twice: stride = the producer's own
+  rhythm vs 4×. Same encoding, SAME VERDICT WORD, and the readings moved:
+  fold fraction 0.000 → 0.083, deepest bucket 0 → 4 records collapsed into
+  one vector, per-cell readings differing bit-for-bit. Detection, not
+  certification — the aliasing note the engine ships is repeated at the
+  surface that shows it.
+- **`watermark`** — the −474.7 d record refused (B1/A3): experiment #8's
+  measured clock offsets (`clocks_final.json`, the T4-pinned values),
+  scaled honestly into stream seconds (q1's +343 ms stated as 0 s at second
+  resolution). Live sequence: q2 ACTIVE pins `now` at its ancient head
+  (refusal to close — the correct behaviour); retiring it lifts the pin; its
+  replayed batch returns `Arrived::Late` at the door; `tick::admit` keeps 12,
+  refuses 6 with the kept sequence's `united_digest` byte-equal to the
+  fresh-ticks digest; `tap_governed` drops exactly q2's six and the governed
+  field equals the admitted-records field BYTE FOR BYTE. With the knob at
+  `u64::MAX` the same stream runs 0.2 law verbatim — the policy is the
+  operator's, the refusal is the engine's.
+- Existing subcommands unchanged (`digest`/`players`/`tick`/`e5`...);
+  `pipeline_digest` still 0x5b40a551883d79b4 exactly.
+- Version `0.2.0` → `0.3.0` (workspace version; tag `lab-v0.3.0`). 31 tests
+  (was 27: the three demos + the excerpt-drift pin), fmt/clippy clean.
 
 ## `perspect-runtime` 0.2.0 — 2026-12-30 — the restart-safe daemon
 
