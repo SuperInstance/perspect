@@ -13,7 +13,7 @@ keywords = ["experiment", "legibility", "simulation", "metrics"]
 categories = ["science"]
 
 [dependencies]
-perspect = { path = "../perspect", version = "0.2.0" }
+perspect = { path = "../perspect", version = "0.3.0" }
 # The published universe the E5 field came out of, pinned to the version
 # E5's lockfile held: every field the lab samples is [real] against it.
 spasim = "0.5.0"

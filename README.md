@@ -85,6 +85,81 @@ if let Some(Render::View { frames, report, .. }) = digest.pull(datum, SiteId(1))
 The lab makes it visible on real data — `perspect-lab digest`, `players`,
 `tick` print per-site verdicts, the absent site's zero-frames counter, and
 the geometry price list, measured (`crates/perspect-lab/src/engine.rs`).
+## The engine (0.3): the gate measures the data too
+
+0.2 proved the gate certifies the **channel** — and an M4 adversarial
+review (fleet, 2026-12-31) put its finger on the hole that left: a channel
+verdict says nothing about an empty window, a stale cell, or a frame whose
+stride folded the signal away. 0.3 closes the adoption list that triage
+produced, entirely additively — every 0.2 golden byte, the E5 reproduction
+and the pinned pipeline digest survived unchanged (`tests/golden_watch.rs`
+pins the whole pre-0.3 byte surface by sha256):
+
+- **The ladder is graded once per perspective, not per pull.**
+  `grade::Ladder` runs the 32 + 64-field protocol for one
+  (encoding, layout, noise); `Digest::pull` reuses it via a cache keyed by
+  `Perspective::address()` (`invalidate_gate` for the manual seam). One
+  battery per distinct registration, and `grade::measure` + the cached
+  ladder produce reports bit-identical to `evaluate` (pinned by test and
+  by `golden_reports_unchanged`).
+- **Fields carry sample sizes now.** `Field.support`, `staleness`,
+  `absent` and `folded` are parallel channels the tap fills for free on
+  the walk it already does: an empty window carries the **explicit absent
+  symbol** instead of grading trivially fine, per-cell statistics and
+  e-values have their `n` back, and sub-stride fold depth is measured per
+  cell — so an aliased field can no longer be *silently* legible.
+- **Per-frame risk in O(cells).** `grade::FrameRisk::assess(report, field,
+  shape)` reports the confusion-margin fraction, absent fraction, max
+  staleness, support floor and an alias warning — the numbers a consumer
+  needs to refuse a frame the channel verdict alone would license.
+- **Watermark-as-now.** `tick::Watermark` defines `now` as the **min over
+  active producers** of their last acknowledged tick (not the chain head,
+  not any wall clock); `TapShape::allowed_lateness` +
+  `tap::tap_governed` + `tick::admit`/`ingest` give past-stamped records
+  (experiment #8's −474.7 d shape) two legal fates — dropped-with-metric
+  or superseded — and never silent entry into a closed window. T4's
+  permutation-stability proofs still stand, unmodified, beside the new
+  `t4b_closed_window_excludes_past_stamped_records`.
+- **M shapes = M computations.** `Digest` memoizes taps by
+  (datum, view key): sites sharing a shape on a datum share one tap, and
+  sites sharing a perspective share one ladder. Output bytes are
+  unchanged by construction — the functions are pure.
+- **Retention.** Entries are pin-refcounted (`ingest` pins,
+  `release_datum`/`retain_datum`/`gc`): a datum absent from every live
+  perspective becomes evictable. The tape one floor up is
+  append-only by law — its bound is snapshot/checkpoint compaction
+  anchored by a fleet-cert attestation of the head it replaces, never a
+  forgotten prefix.
+
+**Determinism, scoped to the test that proves it.** `t1b` runs the field
+pipeline in a *second process* over fresh stdin (canonical record bytes)
+and demands a bit-identical digest; `golden_watch` and the E5 acceptance
+additionally passed on a second toolchain (1.99 vs 1.100.1) on this box.
+The label path contains libm calls (`exp`, `atan2`, `sqrt`), so the claim
+is **byte-identical for a pinned toolchain**, cross-process, cross-run —
+machine-universal claims would need the cross-arch probe, which is
+honestly still open. The claim follows the test, never ahead of it.
+
+**What the adoption triage deferred (not oversights — calls):**
+server-side capability-scoped taps and per-producer hash chains (both
+0.4+), the full Nyquist-aware anti-alias certification (the support +
+fold channels *detect* collapse; stride warnings against the producer's
+real rate stay open), reconciliation/interpolation policy, and any
+human-subject "need" model.
+
+## What a render proves (attestation, honestly scoped)
+
+A `(tick, perspective)` replay proves what the perspective **computed** at
+that tick — content-addressed inclusion of `state_digest` plus a
+deterministic recompute, verifiable by anyone holding the tape and the
+address. It does **not** prove what anyone was **shown**: shown-ness is an
+observation about a physical display and a mind, and needs its own witness
+(fleet-evidence's display-log line — separate tech, separate claim). The
+0.1-era design note's "players can prove what they were shown, without
+the server having computed it" was unsound as written (M4 review A11, and
+the "attestation trilemma" built on it is a false premise: presence gates
+*whether* frames exist, never *what they are* — T3 keeps views
+byte-identical across pulls, so the trilemma's second horn does not bite).
 
 ## Who this is for
 
@@ -112,7 +187,7 @@ an index* — and a perspective worth holding is one measured to be legible.
 The library has no dependencies; the lab drives the real `spasim` universe.
 
 ```console
-$ cargo test                                   # 110 tests: 78 engine (E5 acceptance + T1–T4) + 32 runtime
+$ cargo test                                   # 145 tests (0.3): engine 85 incl. E5 acceptance, T1–T4b + golden_watch, lab 12, runtime 45
 $ cargo run --release -p perspect-lab -- e5     # the E5 reproduction
 $ cargo run --release -p perspect-lab -- noise-sweep
 $ cargo run --release -p perspect-lab -- fields
@@ -281,6 +356,15 @@ deltas — the five closest neighbors — are:
 |---|---|---|
 | **Server-side interest management / relevancy** — [Unreal Actor Relevancy](https://dev.epicgames.com/documentation/unreal-engine/actor-relevancy-in-unreal-engine); Liu & Theodoropoulos, [ACM CSUR 46(4), 2014](https://dl.acm.org/doi/10.1145/2535417) | PARTIAL prior art | The shipped alternative to I1 — and its inverse: every technique in the survey computes per-client delivery sets server-side, every tick. perspect's server holds no per-connection sets at all; filtering happens observer-side inside the tap/render. |
 | **Deterministic lockstep netcode** — RTS practice, e.g. [Yet Another Sim docs](https://docs.yetanothersim.com/developer/deterministic-lockstep/) | PARTIAL prior art | The closest whole-system cousin of I1+I2: a viewpoint-free server that never simulates, byte-identical clients. But clients replicate the *whole* simulation, not a chosen measured view — no perspective addressing, no legibility gate, and divergence is a bug to avoid rather than a measured property. |
+| **Snapshot–delta netcode: Quake (1996) → QuakeWorld, then Valve's Source** — id Tech's snapshot model; Valve's client-side interpolation lineage (Fiedler & Newell, "The Engineering of Server Side Latency", GDC 2010) | PARTIAL prior art | The engineering lineage of "authoritative snapshots + client-side view shaping" the tap/digest model sits in — but snapshots there are *delivered*, per-client; none of it grades whether the receiver's rendering of a snapshot is legible at all. perspect ships the superset and makes the perspective (not the delivery set) the addressable unit. |
+| **CRDTs & deterministic merge** — [Shapiro, Preguiça, Baquero & Zawirski, INRIA RR-7687, 2011](https://hal.inria.fr/inria-00555588) | PARTIAL prior art | `unite`'s "same set, any arrival order, one order" is exactly deterministic-merge territory; the family difference is HLC-without-correction over a hash-chained tape (SEC-shaped: a chain, not a merge semilattice) + the local-first position that replicas compute UI-quality views offline. |
+| **Certificate Transparency + RATS** — [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) (Laurie et al. 2013), [RFC 9334](https://www.rfc-editor.org/rfc/rfc9334) (Berkay et al. 2023) | PARTIAL prior art | A Merkle log proves *inclusion*, never *truth* — the same boundary `perspect` draws: the tape proves what entered, the gate certifies what a perspective computes, and attestation ("computed", not "shown") needs a witness layer (fleet-cert / fleet-evidence), not more hashing. |
+| **Provenance standards** — [W3C PROV-O](https://www.w3.org/TR/prov-o/), Buneman–Khanna–Tan 2001, Spark RDD lineage | PARTIAL prior art | The datum→tap→field→frame lineage `Digest` carries implicitly (perspective address + content address) is exactly the model these formalize; perspect's delta is that lineage rides *with* a graded verdict, not just with a name. |
+| **Uncertainty rendering** — [Correll, IEEE TVCG 24(1), 2018 (value-suppressing palettes)](https://doi.org/10.1109/TVCG.2017.2744983); MacEachren et al. 2012 | PARTIAL prior art | What legible honesty *looks like* when a channel goes absent/stale — the visual half of the support/staleness channels `Field` now carries; perspect measures the threshold instead of styling it. |
+| **Mixed-initiative** — [Horvitz, CHI 1999](https://doi.org/10.1145/302979.303048) | PARTIAL prior art | "Render only when needed" — presence gates renders here; *need* (expected value of showing) remains unmodeled (stays open, triage §4). |
+| **Wisdom-of-crowds dependence** — [Condorcet 1785](https://archive.org/details/essaisurlappli00cond); [Lorenz, Rauhut, Schweitzer & Helbing, PNAS 108(12), 2011](https://doi.org/10.1073/pnas.1013322108) | PARTIAL prior art | Multiple perspectives agreeing can be maximal *dependence*, not consensus: content-addressed data makes identical perspectives byte-identical (T3 — a determinism argument, simpler than the jury-theorem framing). (The M4 review cited "Lorenz, Rosenthal & Jadbabaie" — that attribution was wrong; the PNAS paper's authors are Lorenz, Rauhut, Schweitzer and Helbing.) |
+| **Prometheus staleness markers** — [querying-basics](https://prometheus.io/docs/prometheus/latest/querying/basics/) | ESTABLISHED practice | Absent-and-say-so as a first-class sample state; the `absent`/`staleness` channels give the engine the same refusal the Prometheus layer learned the hard way. |
+| **Flink watermarks + allowed lateness** — [Apache Flink](https://flink.apache.org), DataStream API window semantics (watermarks as event-time progress estimates, `allowedLateness` + late-data side outputs) | PARTIAL prior art | `now` = min-over-producers and bounded lateness policy are streaming's textbook answer to clock skew; `Watermark`/`tap_governed` are the engine's std-only, tape-friendly form of the same discipline. |
 | **Legg et al., "Glyph Visualization: A Fail-Safe Design Scheme Based on Quasi-Hamming Distances"** — IEEE CG&A 37(2), 2017, [DOI 10.1109/MCG.2016.66](https://doi.org/10.1109/MCG.2016.66) | PARTIAL prior art | The nearest published theory to the geometry law (accuracy ↔ the alphabet's minimum Hamming distance). A design-time fail-safe guideline, though — not a runtime gate over a rendering pipeline with channel-noise models and issued verdicts. |
 | **RRDtool consolidation functions** — [rrdcreate(1)](https://manpages.debian.org/unstable/rrdtool/rrdcreate.1.en.html), 1997– | ESTABLISHED practice | AVERAGE/MIN/MAX/LAST over an interpolation window is almost isomorphic to `TapShape { window, reduction }`, decades older. It shapes values for plotting and never grades what a reader can learn from the resulting display. |
 | **Measured-legibility research + standards gates** — Smartfonts ([CHI 2016](https://dl.acm.org/doi/10.1145/2984511.2984554)); [WCAG 1.4.3](https://www.w3.org/TR/WCAG22/#contrast-minimum) gated in CI via axe/Lighthouse; [ISO/IEC 18004](https://law.resource.org/pub/us/cfr/ibr/inc/iec/iec.18004.2006.pdf) symbol grading | ESTABLISHED (measurement and gating, separately) | Reader-accuracy-under-noise as the measure, and pass/fail gates on legibility, are both established — offline, pre-deployment, on heuristics (contrast ratio, machine-decode grade). perspect unifies them as a per-tick, per-perspective, confusion-matrix-valued verdict riding every render. |
@@ -302,6 +386,7 @@ Two clarifications the same scan surfaced:
   time) sharing the namespace. No relation: this project grades
   observation encodings and gates renders; it is not a data grid.
 - **HLC inversion.** Rust HLC crates already exist
+
   ([hlc-kit](https://crates.io/crates/hlc-kit),
   [hlc_clock](https://crates.io/crates/hlc_clock)), and standard HLC keeps
   the physical component "close to wall time" as a design goal — `hlc-kit`
@@ -319,6 +404,10 @@ Two clarifications the same scan surfaced:
 - [x] ASCII previews + contact sheets — the [unverified] judgement, made inspectable
 - [x] The engine (0.2): united tick, shaped taps, lazy digestion — T1–T4 pinned,
       lab demos on real fleet streams
+- [x] The engine (0.3): gate ladder cached per perspective, field support/staleness/
+      absent/folded channels, FrameRisk, watermark-as-now + allowed_lateness (T4
+      semantics extended, goldens bit-identical), shape-keyed dedup, pin/refcount GC —
+      the M4 review's adoption list, additive-first
 - [x] The daemon (perspect-runtime 0.2.0): ground-truth streams → hash-chained
       tick tape → shaped taps → present observers only, with a live `box-state`
       adapter, two real overnight production runs, restart-safe tails and a

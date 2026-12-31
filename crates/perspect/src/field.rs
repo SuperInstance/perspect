@@ -4,6 +4,11 @@
 //! constants, so the same sampler addresses any [`CellGrid`]. The arithmetic
 //! is E5's unchanged — the draw order, the kernel, the quartiles — because
 //! the battery's reproduction of E5 depends on it.
+//!
+//! 0.3 adds the honesty channels (support, staleness, absent, folded) as
+//! strictly parallel vectors: `dir`, `magnitude`, `labels` and `domain` — the
+//! golden pipeline bytes — are computed exactly as before, and nothing in
+//! the digest/gate path that existed at 0.2 reads the new channels.
 
 use crate::glyph::dir_index;
 use crate::panel::CellGrid;
@@ -86,6 +91,63 @@ pub struct Field {
     pub labels: Labels,
     /// The sampling domain `(x0, y0, x1, y1)` in world units.
     pub domain: (f64, f64, f64, f64),
+    /// Per cell: the number of distinct source records that reached it.
+    ///
+    /// 0 for a cell no record touched — with `field::build` (a stateless
+    /// kernel over a sample set) every cell reads the whole set, so this
+    /// is `samples.len()`. The value is what makes per-cell statistics
+    /// computable: an e-value's sample size survives the reduction
+    /// instead of being divided away. `(support == 0)` is the ONLY
+    /// legitimate reading of a zero-label cell: support 0 means absent,
+    /// not "measured still".
+    pub support: Vec<u32>,
+    /// Per cell: ticks elapsed since the newest record that reached it,
+    /// in stream time units — `None` when the field carries no time
+    /// channel (an empty window, or the untimed kernel sampler). A cell
+    /// with `staleness == None` and `support > 0` never happens from the
+    /// tap path; the tap always knows how old its freshest member is.
+    pub staleness: Vec<Option<u64>>,
+    /// Per cell: the explicit absent symbol — `support == 0`.
+    ///
+    /// An empty window renders as zero-label cells for byte compatibility
+    /// with 0.2, but it is never *legible*: the gate's `FrameRisk` reads
+    /// this channel, so an all-absent field is reported as an absent
+    /// snapshot instead of grading "trivially fine" (E2/A6).
+    pub absent: Vec<bool>,
+    /// Per cell: records beyond the first that shared one stride bucket —
+    /// the depth of sub-stride phase collapse the reduction folded away
+    /// (E1/A5). `field::build` has no buckets, so it is all zeros; the tap
+    /// path measures it, and `FrameRisk::warn_aliasing` fires on it.
+    pub folded: Vec<u32>,
+}
+
+impl Field {
+    /// Cell count (the length of every channel vector).
+    pub fn cells(&self) -> usize {
+        self.dir.len()
+    }
+
+    /// How many cells carry the explicit absent symbol.
+    pub fn absent_count(&self) -> usize {
+        self.absent.iter().filter(|&&a| a).count()
+    }
+
+    /// Is this cell absent (no record reached it)?
+    pub fn is_absent(&self, cell: usize) -> bool {
+        self.absent.get(cell).copied().unwrap_or(false)
+    }
+
+    /// The smallest per-cell support — the e-value sample-size floor.
+    pub fn min_support(&self) -> u32 {
+        self.support.iter().copied().min().unwrap_or(0)
+    }
+
+    /// True when NO cell has support: the whole window is empty. This is
+    /// the shape of the E2/A6 failure — an empty Field that used to grade
+    /// as if it had measured something.
+    pub fn all_absent(&self) -> bool {
+        !self.support.is_empty() && self.support.iter().all(|&s| s == 0)
+    }
 }
 
 /// The bounding box of the samples, padded by `margin` of the larger side.
@@ -171,11 +233,21 @@ pub fn build(samples: &[Sample], bandwidth: f64, grid: &CellGrid) -> Field {
         }
     }
     let labels = quantise(&dir, &magnitude);
+    let cells = grid.cells();
+    let support = vec![samples.len() as u32; cells];
     Field {
         dir,
         magnitude,
         labels,
         domain,
+        // The kernel sampler has no time axis and no buckets: every cell
+        // reads every sample (support = the sample count), staleness and
+        // fold depth do not exist here. Absence is real when the sample
+        // set is empty — the field measured nothing, and says so.
+        support,
+        staleness: vec![None; cells],
+        absent: vec![samples.is_empty(); cells],
+        folded: vec![0u32; cells],
     }
 }
 
@@ -272,6 +344,25 @@ mod tests {
                 "row {row}: west {west}, east {east}"
             );
         }
+    }
+
+    #[test]
+    fn channels_are_parallel_to_the_golden_vectors() {
+        let grid = Layout::e5().grid;
+        let samples = [sample(0.0, 0.0, 1.0, 0.0), sample(10.0, 10.0, 0.0, 1.0)];
+        let f = build(&samples, 5.0, &grid);
+        assert_eq!(f.cells(), grid.cells());
+        assert!(
+            f.support.iter().all(|&s| s == 2),
+            "kernel reads every sample"
+        );
+        assert!(f.staleness.iter().all(|s| s.is_none()));
+        assert!(f.folded.iter().all(|&x| x == 0));
+        assert!(!f.all_absent());
+        let empty = build(&[], 5.0, &grid);
+        assert!(empty.all_absent(), "an empty sample set is an absent field");
+        assert_eq!(empty.absent_count(), grid.cells());
+        assert_eq!(empty.min_support(), 0);
     }
 
     #[test]

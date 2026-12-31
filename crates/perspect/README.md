@@ -18,6 +18,16 @@ registry where one datum registers as different perspectives in different
 sites and renders materialise lazily, only for present observers, always
 riding their `grade` verdict). Additive: the 0.1 surface is untouched.
 
+Since 0.3 the gate measures the *frame*, not only the channel: the
+(encoding, layout, noise) ladder is graded once per perspective, `Field`
+carries support/staleness/absent/folded channels, a per-frame
+`FrameRisk` pass reads them in O(cells), `tick::Watermark` makes `now`
+the min over active producers with `allowed_lateness` refusing
+past-stamped records into closed windows, and `Digest` dedups by shape
+key and garbage-collects by refcount. All of it additive — the 0.2 byte
+surface is sha256-pinned in `tests/golden_watch.rs` and passed unchanged
+across two rustc toolchains at release.
+
 ```rust
 use perspect::field::{self, Sample};
 use perspect::encode::Hatch2x2;

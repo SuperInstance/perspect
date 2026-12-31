@@ -1,7 +1,9 @@
-# The daemon leg of the family: it connects the `perspect` engine (0.2) to
+# The daemon leg of the family: it connects the `perspect` engine (0.2/0.3) to
 # live ground-truth streams. Versioned on its own so adding the runtime does
 # not force a re-publish of `perspect` / `perspect-lab` (the workspace holds
-# them at 0.2.0; cargo allows per-crate versions).
+# them at 0.2.0 (perspect itself went explicit
+# at 0.3.0 so the additive gate-cache/watermark release ships without a
+# coordinated family bump); cargo allows per-crate versions).
 [package]
 name = "perspect-runtime"
 description = "The perspect runtime: tail ground-truth streams, append united ticks to a hash-chained tape, serve shaped taps, and render frames only for present observers."
@@ -23,7 +25,7 @@ name = "perspect-runtime"
 path = "src/main.rs"
 
 [dependencies]
-perspect = { path = "../perspect", version = "0.2.0" }
+perspect = { path = "../perspect", version = "0.3.0" }
 # The tape format owner: `fleet-cell` carries the byte-exact Rust twin of
 # `unoq-witness/tape.py` (sha256 chain, genesis = 64 zeros, Python-repr
 # number parity) plus its verifier. Depending on it beats reimplementing the

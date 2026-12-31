@@ -4,10 +4,125 @@ All notable changes to the workspace: `perspect`, `perspect-lab`, and (from
 here on) `perspect-runtime`. Dates are the fleet's. This project keeps
 additive releases: the published numbers are acceptance tests and never move.
 
-The three crates are versioned independently now. `perspect` and
-`perspect-lab` move together on the workspace version (`0.2.0`, tag `v0.2.0`);
-`perspect-runtime` carries its own `0.1.0` and is tagged `runtime-v0.1.0`, so
-shipping the daemon never forces a republish of the engine.
+The three crates are versioned independently now. `perspect` carries its own
+`0.3.0` (tag `v0.3.0`); `perspect-lab` moves on the workspace version
+(`0.2.0`) and `perspect-runtime` stays on its own `0.2.0` (tag
+`runtime-v0.2.0`): the 0.3 engine release is additive, so the sibling
+0.3.x bumps are follow-on lane work, not collateral of this publish.
+
+## `perspect` 0.3.0 — 2026-12-31 — the gate measures the data, not just the channel
+
+The M4 adversarial review of the engine design (fleet lane,
+`reports/m4-review-triage.md`: 24 REAL of 37 scored claims, three of the
+four blocks-0.3 items sharing one root — **the gate certifies the channel,
+not the data**) landed as an additive release. The adoption list came in
+carrying one law: no published golden may move. It didn't — the entire
+0.2 byte surface (five T2-shape fields, three E5 report vectors, three
+`Digest::pull` renders) is now pinned by sha256 in
+`crates/perspect/tests/golden_watch.rs`, captured from the published 0.2.0
+tree BEFORE any 0.3 edit, and it passed unchanged on the release toolchain
+(1.100.1) AND a second toolchain (1.99): 145/145 workspace tests, zero
+warnings, clippy `-D warnings` clean, `pipeline_digest`
+`0x5b40a551883d79b4` still exact.
+
+- **Gate cache + static ladder** (triage adopt-1; kills D1/A10). The
+  (encoding, noise) battery — 32 clean + 64 noisy trial fields, both
+  readers, the confusion matrix, the accuracies — is graded ONCE per
+  perspective registration: `grade::Ladder::build`, cached in `Digest`
+  keyed by `Perspective::address()` (sha256 of canonical shape+encoding+
+  layout bytes), with `invalidate_gate` as the explicit seam. Per-frame
+  work drops to the O(cells) `grade::measure` pass. `evaluate()` is now
+  `Ladder::build` + `measure` and produces **bit-identical reports**
+  (`ladder_plus_measure_is_bit_identical_to_evaluate`).
+- **Field honesty channels + FrameRisk** (adopt-2; kills E2/E3/A6/A7,
+  partially E1/A5). `Field` gains parallel vectors `support` (per-cell
+  record count — e-values get their sample sizes back), `staleness`,
+  `absent` (the explicit absent symbol: an empty window reports support 0
+  everywhere, `FrameRisk::silent()` refuses to read it as "still"), and
+  `folded` (per-cell sub-stride fold depth: how many records collapsed
+  into one bucket vector — the aliasing hole now leaves MEASURABLE
+  evidence). `grade::FrameRisk::assess(report, field, shape)`: margin
+  fraction from the cached confusion matrix, absent fraction, max
+  staleness, support floor, alias warning + `FrameState` — all O(cells).
+  **Honest scope:** detection, not certification — true anti-alias
+  (Nyquist-aware stride bounds against the producer's real rate) stays
+  open; the README states it as such.
+- **Watermark-as-now + allowed_lateness** (adopt-3; kills the blocks-0.3
+  B1/A3 for multi-board use). `tick::Watermark`: `now` = min over ACTIVE
+  producers of their last acknowledged tick (Flink discipline, P4/P5
+  prior art); `ack`/`ingest`/`retire`/`closed_at`/`is_closed`;
+  `tick::admit` refuses past-stamped ticks entry into closed windows
+  (counted, never silent); `TapShape::allowed_lateness` +
+  `tap::tap_governed` (Lateness::Drop | Supersede, counted metrics — the
+  −474.7 d shape cannot join a closed window's field, and a field over
+  governed input equals a field over the admitted records, byte for byte).
+  **T4 semantics rewritten as required:** the 0.2 permutation-stability
+  and no-rewrite assertions still run verbatim inside `t4`, and
+  `t4b_closed_window_excludes_past_stamped_records` adds the closed-window
+  exclusion, the arrival gate, and the permutation-stability OF admission
+  itself. The shipped runtime stays single-daemon-writer — that IS the
+  sequencer for 0.3 (the doc-vs-code contradiction the review caught is
+  now said plainly).
+- **Shape-keyed computation dedup** (adopt-4; kills D5). `Digest` memos
+  the tapped `Field` per (datum, view key = sha256 of shape+grid identity):
+  M distinct shapes cost M computations, N sites sharing a shape cost one,
+  and repeated pulls cost zero (purity makes the reuse bit-exact by
+  construction).
+- **T1 extended to a second process** (adopt-5; E8/A8).
+  `t1b_cross_process_fresh_stdin_byte_identity`: the test binary
+  re-executes itself with the record stream piped through fresh stdin and
+  demands an identical field digest — no shared address space. The
+  published claim is toolchain-scoped ("byte-identical for a pinned
+  toolchain", proved across processes and across rustc 1.99/1.100.1 on
+  the release box); the libm-bearing label path (`exp`/`atan2`) is why
+  the universal cross-machine claim stays deferred, per the triage: the
+  claim follows the test.
+- **Digest-table GC + retention note** (adopt-6; kills D4). Entries are
+  refcounted: `ingest` pins, `retain_datum`/`release_datum` adjust,
+  `gc` drops memos whose view has no live site and evicts entries at zero
+  pins with no cached memo — absent-all-perspectives finally means
+  evictable. Callers that never touch the API keep 0.2's retain-forever
+  behaviour byte-identically. The tape's companswer (hash chains cannot
+  be rewritten) is documented beside it: snapshot checkpoints + fleet-cert
+  anchors, never a forgotten prefix.
+- **Docs & attestation wording** (adopt-7). README: a "What a render
+  proves" section — a `(tick, perspective)` replay proves what was
+  COMPUTED, not what was SHOWN (A11); the attestation-trilemma framing is
+  rejected as resting on a false premise (A2: presence gates existence,
+  not bytes — T3). Prior-art table + nine entries (Fiedler/Valve snapshot
+  netcode, CRDT/Shapiro 2011, local-first, CT RFC 6962 + RATS RFC 9334,
+  PROV-O/Buneman/Spark, Correll 2018, Horvitz 1999, Condorcet 1785 +
+  Lorenz PNAS 2011 **with the corrected author list** — Lorenz, Rauhut,
+  Schweitzer & Helbing, not the review's "Lorenz/Rosenthal/Jadbabaie" —
+  and the Prometheus staleness marker; the Nardelli/Boulanger exact
+  citations stay UNVERIFIED and uncited per triage §4). Geometry-law
+  price-list framing now says "no such upgrade exists" above the code
+  parameter bound (Singleton/union-bound family, Plotkin properly scoped).
+
+**Deferred by Casey's call (triage §2/§3, not oversights):** server-side
+capability-scoped taps (thesis change, ≥0.4), per-producer hash chains
+(fleet-cell tape-format work), full Nyquist anti-alias certification,
+partitioned multi-producer merge semantics (needs a second real producer),
+egress budgets, the "need" vs "presence" observer model.
+
+**API surface (all additive; no 0.2 signature changed):**
+`grade::{Ladder, measure, FrameRisk, FrameState}`, `field::{support,
+staleness, absent, folded}` fields + `Field::{cells, absent_count,
+is_absent, min_support, all_absent}`, `tap::{TapShape::allowed_lateness,
+with_allowed_lateness, canonical_bytes, Lateness, GovernedTap,
+tap_governed}`, `tick::{Watermark, Arrived, Admission, admit}`,
+`digest::{Perspective::address, Perspective::canonical_bytes,
+Perspective::view_key, Render::risk (View field + accessor),
+Digest::{gate_builds, gate_cache_len, taps_computed, memos_len,
+invalidate_gate, entry_pin, retain_datum, release_datum, gc}, GcReport}`.
+
+`perspect-lab` and `perspect-runtime` keep their `0.2.0` versions (their
+manifests now REQUIRE `perspect ^0.3` at the path so the workspace builds;
+their published crates.io manifests keep ^0.2 and stay byte-valid against
+the retained 0.2.0 release). Consuming the new engine APIs from the lab
+demos and the daemon watermark wiring is the 0.3.x follow-on train — NOT
+published with this release.
+
 
 ## `perspect-runtime` 0.2.0 — 2026-12-30 — the restart-safe daemon
 

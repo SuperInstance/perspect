@@ -15,7 +15,7 @@
 //! `tick`'s chain digest): std only, no deps, no unsafe.
 
 use crate::encode::{CellEncoding, Glyph3x5, Hatch2x2, Hatch3x3, Pulse12, Threshold};
-use crate::grade::{self, Report};
+use crate::grade::{self, FrameRisk, Ladder, Report};
 use crate::panel::{Frame, Layout};
 use crate::tap::{self, TapShape, TimestampedRecord};
 use std::collections::HashMap;
@@ -184,6 +184,56 @@ impl Perspective {
             layout,
         }
     }
+
+    /// Canonical identity bytes of the whole perspective: shape bytes,
+    /// the encoding discriminant, and every grid/panel dimension as
+    /// little-endian words.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = self.tap.canonical_bytes();
+        out.push(match self.encoding {
+            EncodingId::Threshold => 0,
+            EncodingId::Hatch2x2 => 1,
+            EncodingId::Hatch3x3 => 2,
+            EncodingId::Pulse12 => 3,
+            EncodingId::Glyph3x5 => 4,
+        });
+        for v in [
+            self.layout.grid.cols,
+            self.layout.grid.rows,
+            self.layout.grid.cell_w,
+            self.layout.grid.cell_h,
+            self.layout.panel.width,
+            self.layout.panel.height,
+        ] {
+            out.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        out
+    }
+
+    /// The perspective address: sha256 of its canonical bytes. The gate
+    /// cache is keyed by it — two registrations of the same perspective
+    /// (M4 review D1: "grade the ladder ONCE per registration") share one
+    /// ladder, and changing any half moves the address, invalidating the
+    /// old entry by construction rather than by staleness.
+    pub fn address(&self) -> Address {
+        sha256(&self.canonical_bytes())
+    }
+
+    /// The memo identity of the VIEW half (tap shape + grid): two sites
+    /// with the same shape on the same grid tap the same Field once,
+    /// regardless of which encoding they render it through (0.3 dedup).
+    pub fn view_key(&self) -> [u8; 32] {
+        let mut bytes = self.tap.canonical_bytes();
+        for v in [
+            self.layout.grid.cols,
+            self.layout.grid.rows,
+            self.layout.grid.cell_w,
+            self.layout.grid.cell_h,
+        ] {
+            bytes.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        sha256(&bytes)
+    }
 }
 
 /// A digest site: an observer lane inside the agent.
@@ -216,6 +266,10 @@ pub enum Render {
         frames: Vec<Frame>,
         /// The battery report for this (datum, perspective) — the gate.
         report: Report,
+        /// The per-frame risk pass over the field that produced this view
+        /// (0.3): absent fraction, staleness, support floor, fold depth —
+        /// the data-side companion of the channel-side `report`.
+        risk: FrameRisk,
     },
 }
 
@@ -244,6 +298,14 @@ impl Render {
         }
     }
 
+    /// The per-frame risk pass, `None` when nothing was rendered.
+    pub fn risk(&self) -> Option<FrameRisk> {
+        match self {
+            Render::NotPresent { .. } => None,
+            Render::View { risk, .. } => Some(*risk),
+        }
+    }
+
     /// Was a view materialised (was presence open)?
     pub fn materialised(&self) -> bool {
         matches!(self, Render::View { .. })
@@ -257,10 +319,42 @@ struct Site {
 }
 
 /// The digestion table: content-addressed entries plus registered sites.
+///
+/// 0.3 adds the three amortization ledgers, all of them caches — none can
+/// change a produced byte, every produced byte now costs less to produce:
+///
+/// * `gates`: the graded (encoding, layout, noise) **ladder per
+///   perspective address** — the battery runs once per registration, not
+///   per pull (kills D1's per-pull full battery; invalidation is keyed by
+///   the perspective address).
+/// * `memos`: the tapped `Field` per (datum, view key) — M sites sharing a
+///   shape on a datum share ONE tap computation (kills D5's N×M
+///   recomputation; byte-identity is by construction, the tap is pure).
+/// * `entry_pins` + `shape_refs`: the GC ledger. An entry is pinned once
+///   by its ingest; `release_datum` unpins; `gc` drops memos whose view
+///   key no longer has a live registered site and evicts entries with no
+///   pin and no memo (D4 — `withdraw` alone could never have shrunk the
+///   table at 0.2).
 #[derive(Default)]
 pub struct Digest {
     entries: HashMap<Address, Vec<u8>>,
     sites: HashMap<SiteId, Site>,
+    gates: HashMap<Address, Arc<Ladder>>,
+    memos: HashMap<(Address, [u8; 32]), crate::field::Field>,
+    shape_refs: HashMap<[u8; 32], u64>,
+    entry_pins: HashMap<Address, u64>,
+    batteries_built: u64,
+    taps_computed: u64,
+}
+
+/// What one [`Digest::gc`] pass released.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Cached fields dropped (their views have no live site; recomputing
+    /// one on the next pull is pure, so this is cache loss, not data loss).
+    pub memos_dropped: usize,
+    /// Entry bytes evicted (unpinned, unmemorised, unseen).
+    pub entries_evicted: usize,
 }
 
 impl Digest {
@@ -269,10 +363,16 @@ impl Digest {
         Digest::default()
     }
 
-    /// Ingest raw bytes: the address is their sha256, stored once.
+    /// Ingest raw bytes: the address is their sha256, stored once. The
+    /// first ingest of a fresh datum pins it against `gc` (0.2 kept every
+    /// entry forever; 0.3 keeps them until RELEASED and garbage-collected
+    /// — a caller that never touches the new API sees the old behaviour).
     pub fn ingest(&mut self, bytes: &[u8]) -> Address {
         let addr = sha256(bytes);
-        self.entries.entry(addr).or_insert_with(|| bytes.to_vec());
+        if let std::collections::hash_map::Entry::Vacant(e) = self.entries.entry(addr) {
+            e.insert(bytes.to_vec());
+            *self.entry_pins.entry(addr).or_insert(0) += 1;
+        }
         addr
     }
 
@@ -294,6 +394,13 @@ impl Digest {
         perspective: Perspective,
         presence: Arc<AtomicBool>,
     ) {
+        if let Some(old) = self.sites.get(&site_id) {
+            let key = old.perspective.view_key();
+            if let Some(n) = self.shape_refs.get_mut(&key) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        *self.shape_refs.entry(perspective.view_key()).or_insert(0) += 1;
         self.sites.insert(
             site_id,
             Site {
@@ -304,9 +411,121 @@ impl Digest {
         );
     }
 
-    /// Withdraw a site: its renders stop being produced.
+    /// Withdraw a site: its renders stop being produced, and its view key
+    /// loses one live reference (the memo it cached becomes GC-eligible
+    /// once no other site shares the view).
     pub fn withdraw(&mut self, site_id: SiteId) -> bool {
-        self.sites.remove(&site_id).is_some()
+        match self.sites.remove(&site_id) {
+            Some(site) => {
+                let key = site.perspective.view_key();
+                if let Some(n) = self.shape_refs.get_mut(&key) {
+                    *n = n.saturating_sub(1);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    // ---- 0.3 caches, ledger and GC -------------------------------------
+
+    /// How many ladders (graded perspectives) were built: one per distinct
+    /// perspective address, never one per pull.
+    pub fn gate_builds(&self) -> u64 {
+        self.batteries_built
+    }
+
+    /// Cached perspective addresses (the ladder cache size).
+    pub fn gate_cache_len(&self) -> usize {
+        self.gates.len()
+    }
+
+    /// How many tap computations actually ran (the memo cache skipped the
+    /// rest): M distinct views of one datum cost M, not one per pull.
+    pub fn taps_computed(&self) -> u64 {
+        self.taps_computed
+    }
+
+    /// Live view keys in the memo table.
+    pub fn memos_len(&self) -> usize {
+        self.memos.len()
+    }
+
+    /// Drop the cached ladder for one perspective (the explicit
+    /// invalidation seam — re-pulling rebuilds it). Re-REGISTERING the
+    /// same perspective is NOT invalidation: same address, same ladder —
+    /// that is the point of keying by the perspective.
+    pub fn invalidate_gate(&mut self, perspective: &Perspective) -> bool {
+        self.gates.remove(&perspective.address()).is_some()
+    }
+
+    /// The current pin count of an entry (0 when unknown or released).
+    pub fn entry_pin(&self, datum: &Address) -> u64 {
+        self.entry_pins.get(datum).copied().unwrap_or(0)
+    }
+
+    /// Add one pin to an entry (pairs with [`release_datum`]).
+    pub fn retain_datum(&mut self, datum: Address) -> u64 {
+        if !self.entries.contains_key(&datum) {
+            return 0;
+        }
+        *self.entry_pins.entry(datum).or_insert(0) += 1;
+        self.entry_pin(&datum)
+    }
+
+    /// Remove one pin from an entry. At zero pins with no cached memo the
+    /// entry becomes evictable by [`gc`] — the absent-all-perspectives
+    /// condition of the M4 review's D4.
+    pub fn release_datum(&mut self, datum: Address) -> u64 {
+        match self.entry_pins.get_mut(&datum) {
+            Some(n) => {
+                *n = n.saturating_sub(1);
+                *n
+            }
+            None => 0,
+        }
+    }
+
+    /// One GC pass: drop memos whose view key has no live registered site
+    /// (cache), then evict entries with zero pins and no remaining memo
+    /// (data). Idempotent; without `release_datum` calls it never evicts
+    /// data, so the 0.2 retention behaviour is the default.
+    ///
+    /// TAPE RETENTION (the same law one floor up): the hash-chained state
+    /// tape this table feeds is append-only and its prev_hash chain
+    /// cannot be compacted by rewriting entries — the family's answer is
+    /// snapshot/checkpoint compaction anchored by a fleet-cert
+    /// attestation of the head it replaces (design note in the README
+    /// roadmap): eviction here keeps the digest economy bounded; the
+    /// tape's bound is a checkpointed anchor, never a forgotten prefix.
+    pub fn gc(&mut self) -> GcReport {
+        let mut memos_dropped = 0usize;
+        let dead: Vec<(Address, [u8; 32])> = self
+            .memos
+            .keys()
+            .filter(|(_, view)| self.shape_refs.get(view).copied().unwrap_or(0) == 0)
+            .copied()
+            .collect();
+        for key in dead {
+            self.memos.remove(&key);
+            memos_dropped += 1;
+        }
+        let held: std::collections::HashSet<Address> = self.memos.keys().map(|(d, _)| *d).collect();
+        let dead_entries: Vec<Address> = self
+            .entries
+            .keys()
+            .filter(|&&d| self.entry_pins.get(&d).copied().unwrap_or(0) == 0 && !held.contains(&d))
+            .copied()
+            .collect();
+        let entries_evicted = dead_entries.len();
+        for d in dead_entries {
+            self.entries.remove(&d);
+            self.entry_pins.remove(&d);
+        }
+        GcReport {
+            memos_dropped,
+            entries_evicted,
+        }
     }
 
     /// Frames this site has materialised across all pulls — the laziness
@@ -333,26 +552,54 @@ impl Digest {
             });
         }
         let records = decode_records(&bytes)?;
-        let field = tap::tap(
-            &records,
-            &site.perspective.tap,
-            &site.perspective.layout.grid,
-        );
-        let enc = site.perspective.encoding.encoding();
-        let frames = enc.render(&field.labels, &site.perspective.layout);
-        let report = grade::evaluate(
+        let persp = site.perspective;
+        let enc = persp.encoding.encoding();
+        // Memo: one tap per (datum, view). Pure function, so the cached
+        // field is bit-identical to a recomputed one — dedup cannot move a
+        // golden, it can only skip recomputing it (0.3, kills D5).
+        let view = persp.view_key();
+        let field = if let Some(f) = self.memos.get(&(datum, view)) {
+            f.clone()
+        } else {
+            let f = tap::tap(&records, &persp.tap, &persp.layout.grid);
+            self.taps_computed += 1;
+            self.memos.insert((datum, view), f.clone());
+            f
+        };
+        // Ladder: one graded battery per perspective ADDRESS (0.3, kills
+        // the per-pull full battery the M4 review measured at D1).
+        let paddr = persp.address();
+        let ladder = if let Some(l) = self.gates.get(&paddr) {
+            l.clone()
+        } else {
+            let l = Arc::new(Ladder::build(
+                enc,
+                &persp.layout,
+                &grade::GradeOptions::default(),
+            ));
+            self.batteries_built += 1;
+            self.gates.insert(paddr, l.clone());
+            l
+        };
+        let frames = enc.render(&field.labels, &persp.layout);
+        let report = grade::measure(
             enc,
+            &ladder,
             &field.labels,
-            &site.perspective.layout,
+            &persp.layout,
             &grade::GradeOptions::default(),
         );
+        let risk = FrameRisk::assess(&report, &field, &persp.tap);
         let count = frames.len() as u64;
-        site.frames_materialised += count;
+        if let Some(site) = self.sites.get_mut(&site_id) {
+            site.frames_materialised += count;
+        }
         Some(Render::View {
             site: site_id,
             datum,
             frames,
             report,
+            risk,
         })
     }
 }
@@ -455,5 +702,101 @@ mod tests {
         // Withdrawn site: None, and frames already produced stay counted zero.
         assert!(d.withdraw(SiteId(1)));
         assert!(d.pull(datum, SiteId(1)).is_none());
+    }
+
+    #[test]
+    fn ladder_is_graded_once_per_perspective_not_per_pull() {
+        let records = [
+            TimestampedRecord::new(0, 10.0, 0.0, 1.0, 0.0),
+            TimestampedRecord::new(1, 11.0, 1.0, 1.0, 0.0),
+        ];
+        let mut d = Digest::new();
+        let datum = d.ingest_records(&records);
+        let persp = Perspective::new(
+            TapShape::new(1, 1, crate::tap::Reduction::Mean),
+            EncodingId::Hatch2x2,
+            Layout::e5(),
+        );
+        let live = Arc::new(AtomicBool::new(true));
+        d.register(SiteId(1), persp, live.clone());
+        // Same perspective, second site: same address, shared ladder.
+        d.register(SiteId(2), persp, live);
+        let r1 = d.pull(datum, SiteId(1)).unwrap();
+        let r2 = d.pull(datum, SiteId(2)).unwrap();
+        assert_eq!(
+            r1.frames(),
+            r2.frames(),
+            "same (datum, perspective): byte-identical"
+        );
+        assert_eq!(d.gate_builds(), 1, "ONE battery for both sites");
+        assert_eq!(d.taps_computed(), 1, "ONE tap for the shared view");
+        let _ = d.pull(datum, SiteId(1));
+        assert_eq!(d.gate_builds(), 1);
+        assert_eq!(d.taps_computed(), 1, "memo cache: no recomputation");
+        // A different shape is a different perspective address AND a
+        // different view key: exactly one new computation of each —
+        // M shapes cost M builds, never M per pull (D1 + D5).
+        let other = Perspective::new(
+            TapShape::new(2, 1, crate::tap::Reduction::Mean),
+            EncodingId::Hatch2x2,
+            Layout::e5(),
+        );
+        assert_ne!(persp.address(), other.address());
+        d.register(SiteId(3), other, Arc::new(AtomicBool::new(true)));
+        let r3 = d.pull(datum, SiteId(3)).unwrap();
+        assert_eq!(d.gate_builds(), 2, "ladder cache is perspective-keyed");
+        assert_eq!(d.taps_computed(), 2, "the new view key costs one tap");
+        assert!(r3.risk().is_some(), "every view carries its risk pass now");
+        // Explicit invalidation by address.
+        assert!(d.invalidate_gate(&other));
+        assert_eq!(d.gate_cache_len(), 1);
+        assert!(!d.invalidate_gate(&other), "already gone");
+    }
+
+    #[test]
+    fn gc_drops_dead_memos_and_unpinned_entries() {
+        let records = [TimestampedRecord::new(0, 10.0, 0.0, 1.0, 0.0)];
+        let mut d = Digest::new();
+        let datum = d.ingest_records(&records);
+        let persp = Perspective::new(
+            TapShape::new(1, 1, crate::tap::Reduction::Mean),
+            EncodingId::Hatch2x2,
+            Layout::e5(),
+        );
+        let other = Perspective::new(
+            TapShape::new(4, 2, crate::tap::Reduction::Max),
+            EncodingId::Hatch2x2,
+            Layout::e5(),
+        );
+        d.register(SiteId(1), persp, Arc::new(AtomicBool::new(true)));
+        d.register(SiteId(2), other, Arc::new(AtomicBool::new(true)));
+        assert!(d.pull(datum, SiteId(1)).is_some());
+        assert!(d.pull(datum, SiteId(2)).is_some());
+        assert_eq!(d.memos_len(), 2, "one memo per live view");
+        assert_eq!(d.entry_pin(&datum), 1, "ingest pinned it");
+        // Site 2's view dies: its memo becomes GC-eligible, but the entry
+        // itself stays (site 1 still views the datum).
+        assert!(d.withdraw(SiteId(2)));
+        let g = d.gc();
+        assert_eq!(g.memos_dropped, 1);
+        assert_eq!(g.entries_evicted, 0);
+        assert!(d.contains(&datum), "site 1 still lives — datum stays");
+        // Site 1 dies and the datum is released: absent-all-perspectives
+        // with no pin — evictable, and gone after gc.
+        assert!(d.withdraw(SiteId(1)));
+        assert_eq!(d.release_datum(datum), 0);
+        let g = d.gc();
+        assert_eq!(g.memos_dropped, 1);
+        assert_eq!(g.entries_evicted, 1);
+        assert!(!d.contains(&datum));
+        // A retained datum survives the same storm.
+        let datum2 = d.ingest_records(&records);
+        d.retain_datum(datum2);
+        assert_eq!(d.entry_pin(&datum2), 2);
+        d.release_datum(datum2);
+        let g = d.gc();
+        assert_eq!(g.entries_evicted, 0, "one pin still held");
+        d.release_datum(datum2);
+        assert_eq!(d.gc().entries_evicted, 1);
     }
 }

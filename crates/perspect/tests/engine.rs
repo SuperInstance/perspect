@@ -313,3 +313,220 @@ fn t4_united_tick_under_extreme_skew() {
     let head = acc_from(&vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(head.wall_hint >= thor_wall);
 }
+
+// ---------------------------------------------------------------- 0.3 --
+
+/// T1, 0.3 extension (E8/A8): determinism across a PROCESS boundary, not
+/// just an in-process double call. The engine test binary re-executes
+/// itself with a fresh stdin (the canonical record bytes) and computes the
+/// field digest there; the parent compares against its own. Two processes,
+/// zero shared address space — summation order, FMA decisions and libm
+/// bindings must line up on their own.
+///
+/// Cross-toolchain: the same digests were additionally verified on this
+/// box across rustc toolchains at release time (see the 0.3.0 CHANGELOG
+/// entry). The label path runs through f64 exp/atan2/sqrt, so the
+/// published claim is toolchain-scoped — "byte-identical for a pinned
+/// toolchain" — never machine-universal.
+#[test]
+fn t1b_cross_process_fresh_stdin_byte_identity() {
+    let records = stream();
+    let shape = TapShape::new(12, 4, Reduction::Quartile).with_domain(dom());
+    let local = field_bytes(&tap(&records, &shape, &Layout::e5().grid));
+
+    // Canonical stdin: the encode_records layout (count, then per record
+    // t + four f64 bit patterns, little-endian).
+    let mut stdin_data = Vec::new();
+    stdin_data.extend_from_slice(&(records.len() as u64).to_le_bytes());
+    for r in &records {
+        stdin_data.extend_from_slice(&r.t.to_le_bytes());
+        for v in [r.x, r.y, r.vx, r.vy] {
+            stdin_data.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+    }
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg("t1_child_emits_field_digest")
+        .arg("--nocapture")
+        .env("PERSPECT_T1_CHILD", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the fresh-stdin child");
+    {
+        use std::io::Write;
+        let mut si = child.stdin.take().expect("child stdin");
+        si.write_all(&stdin_data).expect("feed the stream");
+    }
+    let out = child.wait_with_output().expect("child run");
+    assert!(out.status.success(), "child exited with failure");
+    let text = String::from_utf8(out.stdout).expect("utf8 digest line");
+    let got = text
+        .lines()
+        .find_map(|l| l.strip_prefix("T1CHILD "))
+        .expect("marker line in child stdout");
+    let mut d2 = perspect::digest::Digest::new();
+    let want: String = d2
+        .ingest(&local)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        got.trim(),
+        want,
+        "cross-process field bytes differ: the determinism claim is dead"
+    );
+}
+
+/// The child side of `t1b_cross_process_fresh_stdin_byte_identity`:
+/// reads the canonical record stream from stdin, taps it in a process
+/// that shares nothing with the parent, and prints the field digest.
+/// Env-guarded so a normal test run keeps it inert.
+#[test]
+fn t1_child_emits_field_digest() {
+    if std::env::var("PERSPECT_T1_CHILD").is_err() {
+        eprintln!("t1 child: inert outside the T1b harness");
+        return;
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf).expect("read stdin");
+    let n = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
+    let mut records = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = &buf[8 + i * 40..48 + i * 40];
+        let t = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let f: Vec<f64> = (0..4)
+            .map(|j| {
+                f64::from_bits(u64::from_le_bytes(
+                    b[8 + j * 8..16 + j * 8].try_into().unwrap(),
+                ))
+            })
+            .collect();
+        records.push(TimestampedRecord::new(t, f[0], f[1], f[2], f[3]));
+    }
+    let shape = TapShape::new(12, 4, Reduction::Quartile).with_domain(dom());
+    let bytes = field_bytes(&perspect::tap::tap(&records, &shape, &Layout::e5().grid));
+    let mut d = perspect::digest::Digest::new();
+    let hex: String = d
+        .ingest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    println!("T1CHILD {hex}");
+}
+
+/// T4, 0.3 semantic extension (B1/A3, the review's blocks-0.3 item): the
+/// 0.2 permutation-stability proofs stand IN FULL (asserted again below
+/// through `unite`/`admit`), and the watermark closes the hole the 0.2
+/// T4 actually left: a past-stamped record can no longer land — into a
+/// closed window — silently. The 0.2 test asserted the q2 block "sorts
+/// strictly before Thor"; that stays true for the RAW order, but the
+/// governed paths refuse or count it, so an epoch-joining consumer can no
+/// longer join mismatched eras without a number attached.
+#[test]
+fn t4b_closed_window_excludes_past_stamped_records() {
+    let thor_wall: u64 = 1_767_138_000_000;
+    let q2 = thor_wall - 41_011_840_200;
+    let mut w = perspect::tick::Watermark::new();
+    // The watermark state BEFORE this batch: the live producers' line has
+    // advanced to one tick below Thor's next emission (the incremental
+    // truth), far above q2's factory epoch.
+    w.ack(1, thor_wall - 1);
+    w.ack(2, thor_wall + 343);
+    let mk = |node: u64, wall: u64, i: u8| {
+        let mut d = [0u8; 32];
+        d[0] = node as u8;
+        d[31] = i;
+        Tick::new(node, wall, d)
+    };
+    let fresh: Vec<Tick> = (0..3u8).map(|i| mk(1, thor_wall + i as u64, i)).collect();
+    let ancient: Vec<Tick> = (0..3u8).map(|i| mk(3, q2 + i as u64, i)).collect();
+    let mut batch = fresh.clone();
+    batch.extend(ancient.iter().copied());
+
+    // (1) Closed-window exclusion: the −474.7 d block is refused at the
+    //     gate, and COUNTED — never silently inserted before Thor.
+    let a = perspect::tick::admit(&batch, &w, 0);
+    assert_eq!(
+        a.refused.len(),
+        3,
+        "past stamps cannot enter closed windows"
+    );
+    assert_eq!(a.kept, unite(&fresh), "kept = the clean united sequence");
+    // (2) Permutation stability of admission: any arrival order of the
+    //     same batch refuses the same set and unites the same kept
+    //     sequence — the 0.2 invariant, now under the watermark.
+    let mut rev = batch.clone();
+    rev.reverse();
+    let b = perspect::tick::admit(&rev, &w, 0);
+    assert_eq!(a.kept, b.kept);
+    let mut ar = a.refused.clone();
+    let mut br = b.refused.clone();
+    ar.sort_by_key(|t| t.hlc);
+    br.sort_by_key(|t| t.hlc);
+    assert_eq!(ar, br);
+    // (3) The 0.2 T4 order fact stands for admitted ticks: the united
+    //     ORDER never rewrote a hint. (q2, once its epoch falls inside
+    //     the grace band, unites to the same ancient-first order — legal,
+    //     and now explicitly licensed.)
+    let lenient = perspect::tick::admit(&batch, &w, 41_011_840_200);
+    assert!(lenient.refused.is_empty());
+    let u = unite(&batch);
+    assert!(
+        u.iter().take(3).all(|t| t.hlc.node == 3),
+        "same raw order T4 measured"
+    );
+    // (4) The arrival gate: an in-order tail passes; a replayed ancient
+    //     stamp comes back Late; `now` stays the MIN over live producers.
+    let mut live = perspect::tick::Watermark::new();
+    for t in 0..30u64 {
+        assert_eq!(
+            live.ingest(1, 1_000 + t, 5),
+            perspect::tick::Arrived::OnTime
+        );
+    }
+    assert_eq!(live.now(), Some(1_029));
+    assert_eq!(live.ingest(2, 900, 5), perspect::tick::Arrived::Late);
+    assert_eq!(live.ingest(2, 1_025, 5), perspect::tick::Arrived::OnTime);
+    assert_eq!(
+        live.now(),
+        Some(1_025),
+        "now is the MIN over active producers"
+    );
+    // (5) A governed tap over a healthy tail plus a past-stamped
+    //     interloper: the field equals the field of exactly the admitted
+    //     records — the interloper changed nothing but the counter.
+    let records = stream(); // 24 x 96, t in 0..23
+    let mut w2 = perspect::tick::Watermark::new();
+    w2.ack(1, 23);
+    let mut mixed = records.clone();
+    mixed.push(TimestampedRecord::new(0, 10.0, 0.0, 9000.0, 0.0));
+    let shape = TapShape::new(4, 4, Reduction::Quartile)
+        .with_domain(dom())
+        .with_allowed_lateness(4);
+    let g = perspect::tap::tap_governed(
+        &mixed,
+        &shape,
+        &Layout::e5().grid,
+        &w2,
+        perspect::tap::Lateness::Drop,
+    );
+    assert_eq!(g.closed_at, 19);
+    // t<19: the interloper plus every 0..18 record — 96*19 + 1 = 1825.
+    assert_eq!(
+        g.late_dropped,
+        96 * 19 + 1,
+        "every stamp below the closed line is counted"
+    );
+    let kept_expected: Vec<TimestampedRecord> =
+        records.iter().filter(|r| r.t >= 19).copied().collect();
+    let kept_field = tap(&kept_expected, &shape, &Layout::e5().grid);
+    assert_eq!(
+        g.field.magnitude, kept_field.magnitude,
+        "governed field = governed input, byte for byte"
+    );
+    assert_eq!(g.field.labels.dir, kept_field.labels.dir);
+}

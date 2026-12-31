@@ -8,6 +8,13 @@
 //! input: merges never correct a wall hint, they only take the maximum and
 //! bump the counter, keeping every emitted stamp strictly after everything
 //! the merger had seen.
+//!
+//! 0.3 adds the other half of the freshness story (M4 review B1/A3, prior
+//! art P4 — Flink watermarks): `Watermark`, which defines `now` as the min
+//! over ACTIVE producers of their last acknowledged tick — not the chain
+//! head, not any node's wall clock — and `admit`, which refuses
+//! past-stamped ticks entry into closed windows instead of letting a
+//! −474.7 d epoch silently reorder history when consumers join epochs.
 
 /// A hybrid logical clock stamp: `(wall_hint, counter, node)`.
 ///
@@ -97,6 +104,149 @@ pub fn unite(ticks: &[Tick]) -> Vec<Tick> {
         t.seq = i as u64;
     }
     out
+}
+
+/// The verdict of [`Watermark::ingest`] for one freshly arrived stamp.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arrived {
+    /// In order (or within the lateness grace): enters its windows.
+    OnTime,
+    /// Stamped behind the closed line: must not silently enter history.
+    Late,
+}
+
+/// The freshness watermark: `now` as the min over active producers.
+///
+/// Each producer acknowledges the highest stream tick it has emitted (in
+/// whatever unit the stream calls time — the engine only compares it, same
+/// convention as `HlcStamp::wall_hint`). `now()` is the MINIMUM over the
+/// active set: no window can be declared closed past the slowest live
+/// producer, so a partitioned or stalled producer pins `now` exactly like
+/// a Flink watermark — a past-stamped node can freeze freshness, but can
+/// never inject past records into closed windows (that is [`admit`] /
+/// [`crate::tap::tap_governed`], never the merged order).
+///
+/// A producer that leaves must be [`retired`](Watermark::retire): retiring
+/// it lifts the pin (its last ack stops counting toward the min). Leaving a
+/// −474.7 d node ACTIVE pins `now` at its ancient head — the correct
+/// refusal to close; forgetting to retire a decommissioned node is the
+/// correct liveness bug to file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Watermark {
+    heads: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Watermark {
+    /// A watermark with no active producers: `now()` is `None`.
+    pub fn new() -> Watermark {
+        Watermark::default()
+    }
+
+    /// Record that `producer` has emitted everything through tick `t`
+    /// (per-producer monotone: an ack below the head is a no-op). Returns
+    /// true when `now()` could have moved (the min holder advanced).
+    pub fn ack(&mut self, producer: u64, t: u64) -> bool {
+        let before = self.now();
+        let head = self.heads.entry(producer).or_insert(0);
+        if t > *head {
+            *head = t;
+        }
+        self.now() != before
+    }
+
+    /// `now`: the minimum acknowledged tick over active producers, `None`
+    /// while no producer is active — a daemon must not invent a head.
+    pub fn now(&self) -> Option<u64> {
+        self.heads.values().min().copied()
+    }
+
+    /// The last tick `producer` acknowledged.
+    pub fn producer_head(&self, producer: u64) -> Option<u64> {
+        self.heads.get(&producer).copied()
+    }
+
+    /// How many producers are active (pinning the min).
+    pub fn active(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// Remove a producer from the active set; returns its last head.
+    pub fn retire(&mut self, producer: u64) -> Option<u64> {
+        self.heads.remove(&producer)
+    }
+
+    /// The closed line for a shape with this lateness allowance: tick `t`
+    /// is in a closed window iff `t < closed_at(lateness)`.
+    /// `None` while no producer is active.
+    pub fn closed_at(&self, allowed_lateness: u64) -> Option<u64> {
+        self.now().map(|n| n.saturating_sub(allowed_lateness))
+    }
+
+    /// Arrival gate (the daemon's per-record seam, M4 review B1): judge a
+    /// freshly arriving stamp from `producer` against the closed line
+    /// BEFORE this arrival moves anything. On-time arrivals advance the
+    /// producer head and enter their windows; a stamp below the line —
+    /// the −474.7 d shape, a replayed old log, a mixed-epoch source —
+    /// comes back [`Arrived::Late`] and must be dropped-with-metric or
+    /// superseded by policy, never silently inserted (`tap_governed` is
+    /// the replay-side guard, `Lateness` the shared policy).
+    pub fn ingest(&mut self, producer: u64, t: u64, allowed_lateness: u64) -> Arrived {
+        if self.is_closed(t, allowed_lateness) {
+            return Arrived::Late;
+        }
+        self.ack(producer, t);
+        Arrived::OnTime
+    }
+
+    /// Is tick `t` behind the closed line for this lateness allowance?
+    pub fn is_closed(&self, t: u64, allowed_lateness: u64) -> bool {
+        self.closed_at(allowed_lateness).is_some_and(|c| t < c)
+    }
+}
+
+/// The ledger of [`admit`]: what entered the united sequence and what was
+/// refused as closed-window territory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Admission {
+    /// Accepted ticks, already ordered by [`unite`].
+    pub kept: Vec<Tick>,
+    /// Ticks refused because their stamp is behind the closed line.
+    pub refused: Vec<Tick>,
+}
+
+impl Admission {
+    /// The count of refused past-stamped ticks.
+    pub fn late_dropped(&self) -> usize {
+        self.refused.len()
+    }
+}
+
+/// Unite a tick batch under a watermark: ticks whose `wall_hint` is behind
+/// the closed line never enter (they are returned in `refused`, not
+/// silently appended). The kept set is united exactly as [`unite`] — the
+/// 0.2 order bytes are untouched for any tick that was admitted.
+pub fn admit(ticks: &[Tick], watermark: &Watermark, allowed_lateness: u64) -> Admission {
+    match watermark.closed_at(allowed_lateness) {
+        None => Admission {
+            kept: unite(ticks),
+            refused: Vec::new(),
+        },
+        Some(closed) => {
+            let mut kept = Vec::new();
+            let mut refused = Vec::new();
+            for t in ticks {
+                if t.hlc.wall_hint < closed {
+                    refused.push(*t);
+                } else {
+                    kept.push(*t);
+                }
+            }
+            Admission {
+                kept: unite(&kept),
+                refused,
+            }
+        }
+    }
 }
 
 /// The hash-chain digest of a united sequence: fold sha256 over
@@ -205,5 +355,84 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(united_digest(&ticks), united_digest(&reversed));
         assert_eq!(a.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn watermark_now_is_the_min_over_active_producers() {
+        let mut w = Watermark::new();
+        assert_eq!(w.now(), None, "no producers, no invented head");
+        w.ack(1, 100);
+        w.ack(2, 90);
+        w.ack(3, 140);
+        assert_eq!(w.now(), Some(90), "the slowest live producer pins now");
+        // A per-producer-regressing ack is a no-op (monotone heads).
+        assert!(!w.ack(3, 50));
+        assert_eq!(w.now(), Some(90));
+        // The slow one advances: the min follows, never the max.
+        assert!(w.ack(2, 120));
+        assert_eq!(w.now(), Some(100));
+        // Retiring it lifts its pin.
+        assert_eq!(w.retire(2), Some(120));
+        assert_eq!(w.now(), Some(100));
+        assert_eq!(w.active(), 2);
+        // Closed line + lateness band.
+        assert_eq!(w.closed_at(0), Some(100));
+        assert_eq!(w.closed_at(30), Some(70));
+        assert!(w.is_closed(69, 30) && !w.is_closed(70, 30));
+    }
+
+    #[test]
+    fn admit_refuses_past_stamped_ticks_never_reorders_them_in() {
+        // The −474.7 d shape: q2's ticks carry an ancient wall hint while
+        // Thor and q1 have closed windows far ahead.
+        let thor_wall: u64 = 1_767_138_000_000;
+        let mut w = Watermark::new();
+        w.ack(1, thor_wall);
+        w.ack(2, thor_wall + 343);
+        let q2 = thor_wall - 41_011_840_200;
+        let ancient: Vec<Tick> = (0..3u64)
+            .map(|i| {
+                let mut d = [0u8; 32];
+                d[0] = 3;
+                d[31] = i as u8;
+                Tick::new(3, q2 + i, d)
+            })
+            .collect();
+        let fresh: Vec<Tick> = (0..3u64)
+            .map(|i| {
+                let mut d = [0u8; 32];
+                d[0] = 1;
+                d[31] = i as u8;
+                Tick::new(1, thor_wall + i, d)
+            })
+            .collect();
+        let mut batch = fresh.clone();
+        batch.extend(ancient.iter().copied());
+        let a = admit(&batch, &w, 0);
+        assert_eq!(a.refused.len(), 3, "all of q2 is closed territory");
+        assert_eq!(a.kept, unite(&fresh), "the kept order is the 0.2 order");
+        // No silent insertion: the united sequence of the kept set is
+        // IDENTICAL to what the same ticks unite to without the ancient
+        // block in the input at all.
+        let permuted: Vec<Tick> = batch.iter().rev().copied().collect();
+        let b = admit(&permuted, &w, 0);
+        assert_eq!(a.kept, b.kept, "admission is arrival-order free");
+        let mut ar = a.refused.clone();
+        let mut br = b.refused.clone();
+        ar.sort_by_key(|x| x.hlc);
+        br.sort_by_key(|x| x.hlc);
+        assert_eq!(ar, br, "the same refusals, any arrival order");
+        // With q2's ancient head INSIDE the grace band, admission is
+        // allowed — bounded lateness, not a rejection wall.
+        let lenient = admit(&batch, &w, 41_011_840_200);
+        assert!(lenient.refused.is_empty());
+    }
+
+    #[test]
+    fn admit_without_producers_keeps_everything_united_0_2_style() {
+        let ticks = vec![Tick::new(1, 5, [0u8; 32]), Tick::new(2, 1, [1u8; 32])];
+        let a = admit(&ticks, &Watermark::new(), 0);
+        assert!(a.refused.is_empty());
+        assert_eq!(a.kept, unite(&ticks));
     }
 }

@@ -1,7 +1,12 @@
 [package]
 name = "perspect"
 description = "Perspectives as measurable values: grade an observation encoding before you train on it — the E5 legibility battery as a library."
-version.workspace = true
+# 0.3 carries its own version (the runtime precedent) so the additive gate
+# cache / watermark release publishes without forcing perspect-lab or
+# perspect-runtime — whose published 0.2.0 manifests pin perspect ^0.2 —
+# into this release. Their 0.3.x follow-ons are separate lane work; the
+# workspace path deps here require ^0.3 so the tree stays buildable.
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
