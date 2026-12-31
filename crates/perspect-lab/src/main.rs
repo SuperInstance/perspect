@@ -49,7 +49,10 @@ fn main() {
         "fields" => Some(cmd_fields()),
         "geometry" => Some(cmd_geometry()),
         "sheet" => cmd_sheet(),
-        "digest" => Some(perspect_lab::engine::demo_digest(arg2.as_deref(), arg3.as_deref())),
+        "digest" => Some(perspect_lab::engine::demo_digest(
+            arg2.as_deref(),
+            arg3.as_deref(),
+        )),
         "players" => Some(perspect_lab::engine::demo_players()),
         "tick" => Some(perspect_lab::engine::demo_tick(arg2.as_deref())),
         "pipeline-digest" => Some(format!("pipeline digest: {:016x}\n", pipeline_digest())),

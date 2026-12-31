@@ -115,12 +115,15 @@ fn t2_shape_determines_presentation() {
         ("last-tick", TapShape::new(1, 1, Reduction::Last)),
         ("peak-tick", TapShape::new(1, 1, Reduction::Max)),
         ("quartile", TapShape::new(12, 4, Reduction::Quartile)),
-        ("coarse-fade", TapShape::new(1, 1, Reduction::Last).with_fidelity(900.0)),
+        (
+            "coarse-fade",
+            TapShape::new(1, 1, Reduction::Last).with_fidelity(900.0),
+        ),
     ];
     let mut grids = Vec::new();
     let mut reports: Vec<(&str, Report)> = Vec::new();
     for (name, shape) in &shapes {
-        let shape = shape.clone().with_domain(dom());
+        let shape = (*shape).with_domain(dom());
         let f = tap(&records, &shape, &layout.grid);
         grids.push(f.labels.dir.clone());
         let r = evaluate(
@@ -154,7 +157,10 @@ fn t2_shape_determines_presentation() {
         "shapes must produce >= 2 graded verdicts, got {distinct_verdicts}"
     );
     // Contrasts all distinct where the reduction differs.
-    let mut cs: Vec<u64> = reports.iter().map(|(_, r)| r.directional_contrast.to_bits()).collect();
+    let mut cs: Vec<u64> = reports
+        .iter()
+        .map(|(_, r)| r.directional_contrast.to_bits())
+        .collect();
     cs.sort_unstable();
     cs.dedup();
     assert!(cs.len() >= 3, "measured contrasts must separate the shapes");
@@ -200,7 +206,11 @@ fn t3_lazy_digestion_absent_site_materialises_zero_frames() {
     assert!(matches!(r3, Render::NotPresent { .. }));
     assert_eq!(r3.frames().len(), 0);
     assert_eq!(r3.verdict(), None);
-    assert_eq!(digest.site_frames(SiteId(3)), 0, "absent site materialises NOTHING");
+    assert_eq!(
+        digest.site_frames(SiteId(3)),
+        0,
+        "absent site materialises NOTHING"
+    );
     assert_eq!(digest.site_frames(SiteId(1)), 1);
     assert_eq!(digest.site_frames(SiteId(2)), 12);
     // The observer arrives: only now do bytes exist for that perspective.
@@ -211,7 +221,11 @@ fn t3_lazy_digestion_absent_site_materialises_zero_frames() {
     assert_eq!(digest.site_frames(SiteId(3)), 1);
     // Same datum through different perspectives = different renders, one address.
     let r1b = digest.pull(datum, SiteId(1)).unwrap();
-    assert_eq!(r1b.frames(), r1.frames(), "a view is a pure function of (datum, perspective)");
+    assert_eq!(
+        r1b.frames(),
+        r1.frames(),
+        "a view is a pure function of (datum, perspective)"
+    );
     assert_eq!(digest.site_frames(SiteId(1)), 2);
     // Withdrawal stops production entirely.
     assert!(digest.withdraw(SiteId(2)));
@@ -226,9 +240,9 @@ fn t4_united_tick_under_extreme_skew() {
     // each node's own previous stamp (counter bump, wall untouched).
     let thor_wall: u64 = 1_767_138_000_000;
     let clocks = [
-        (1u64, thor_wall),                    // Thor
-        (2u64, thor_wall + 343),              // uno-q1, +0.343 s
-        (3u64, thor_wall - 41_011_840_200),   // uno-q2, −474.7 d
+        (1u64, thor_wall),                  // Thor
+        (2u64, thor_wall + 343),            // uno-q1, +0.343 s
+        (3u64, thor_wall - 41_011_840_200), // uno-q2, −474.7 d
     ];
     let mut ticks = Vec::new();
     for (node, wall) in clocks {

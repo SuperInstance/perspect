@@ -56,14 +56,14 @@
 //! encodings and metrics, `[unverified]` for the human judgement that has
 //! not been made.
 
-pub mod encode;
-pub mod field;
 /// Intra-agent digestion: a content-addressed registry (private sha256)
 /// where one datum enters once, registers as different perspectives in
 /// different sites, and materialises renders only for present observers —
 /// each render carrying its `grade` verdict as the gate. `[design]` —
 /// engine-0.2 spike, `perspect-engine-design.md` §3.4/§7.
 pub mod digest;
+pub mod encode;
+pub mod field;
 pub mod glyph;
 pub mod grade;
 pub mod noise;

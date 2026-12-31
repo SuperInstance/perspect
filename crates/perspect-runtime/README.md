@@ -166,6 +166,31 @@ of the flow* — with a number on it. And `threshold` has no direction channel, 
 the gate calls it decorative: `gate = stamp` says so on the panel, `gate = refuse`
 writes nothing.
 
+## Prior art & positioning
+
+The engine's full prior-art scan lives in the repository README ("Prior art
+& positioning"); the five closest neighbors are server-side interest
+management (Unreal Actor Relevancy; Liu & Theodoropoulos, ACM CSUR 2014 —
+PARTIAL: per-observer state computed server-side, exactly what this daemon
+refuses to hold), deterministic lockstep (PARTIAL: viewpoint-free server,
+but full-sim replication instead of measured views), Legg et al.'s
+quasi-Hamming glyph design (IEEE CG&A 2017, DOI 10.1109/MCG.2016.66 —
+PARTIAL: design-time guideline, not a runtime gate), RRDtool consolidation
+functions (ESTABLISHED: `TapShape { window, reduction }` has decades-old
+twins that never grade the reader), and measured-legibility standards
+(Smartfonts CHI 2016; WCAG 1.4.3 via axe/Lighthouse CI; ISO/IEC 18004 —
+ESTABLISHED: measurement and pass/fail gating, separately, pre-deployment).
+
+This crate is where one scan finding stops being a claim: **I3 as a
+runtime gate**. No scanned system stamps or refuses renders of a *running
+daemon* on a pre-measured human-reader verdict — and the demo above
+measured exactly that: `threshold` graded decorative at runtime,
+`gate = refuse` writing zero bytes, `gate = stamp` printing
+`*** DECORATIVE … ***` on the panel, and the thermal guard's refusal
+(exit `3`) landing on the tape as recorded data rather than an error.
+Presence, not relevancy, decides who gets frames; the server keeps zero
+per-observer state; the tape stays hash-chained and viewpoint-free.
+
 ## Layout
 
 ```text

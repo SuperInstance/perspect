@@ -49,8 +49,7 @@ fn scan_number(text: &str, i: usize) -> Option<(f64, usize)> {
         j += 1;
     }
     let start = j;
-    while j < b.len()
-        && (b[j].is_ascii_digit() || matches!(b[j], b'-' | b'+' | b'.' | b'e' | b'E'))
+    while j < b.len() && (b[j].is_ascii_digit() || matches!(b[j], b'-' | b'+' | b'.' | b'e' | b'E'))
     {
         j += 1;
     }
@@ -210,7 +209,11 @@ pub struct DigestStats {
 
 /// The digest demo proper: ONE real fleet stream, THREE perspectives, ONE
 /// absent observer. `source` names the stream in the report.
-pub fn digest_report(samples: &[BoxSample], rail: &str, source: &str) -> Option<(String, DigestStats)> {
+pub fn digest_report(
+    samples: &[BoxSample],
+    rail: &str,
+    source: &str,
+) -> Option<(String, DigestStats)> {
     let records = rail_records(samples, rail)?;
     let max_w = records.iter().map(|r| r.x).fold(0.0f64, f64::max);
     let mut dts: Vec<u64> = records
@@ -219,7 +222,12 @@ pub fn digest_report(samples: &[BoxSample], rail: &str, source: &str) -> Option<
         .filter(|d| *d > 0)
         .collect();
     dts.sort_unstable();
-    let dt = if dts.is_empty() { 1 } else { dts[dts.len() / 2] }.max(1);
+    let dt = if dts.is_empty() {
+        1
+    } else {
+        dts[dts.len() / 2]
+    }
+    .max(1);
     // One fixed domain for every site: only the tap shape differs.
     let domain = (0.0, -1.0, (max_w * 1.1).max(1.0), 1.0);
 
@@ -251,7 +259,9 @@ pub fn digest_report(samples: &[BoxSample], rail: &str, source: &str) -> Option<
     digest.register(SiteId(3), audit, Arc::new(AtomicBool::new(false)));
 
     let mut s = String::new();
-    s.push_str("### Engine demo: digest — one real stream, three perspectives, one absent observer\n\n");
+    s.push_str(
+        "### Engine demo: digest — one real stream, three perspectives, one absent observer\n\n",
+    );
     s.push_str(&format!(
         "stream: {source} — {} box-state/v1 samples, rail `{rail}`, unix_ts {:.3} -> {:.3}, median dt {} s. `[real]`\n\n",
         records.len(),
@@ -266,14 +276,22 @@ record shares the y = 0 centre band; direction = sign of the delta (E rising / W
 magnitude = |delta| W. One fixed domain for all sites, so ONLY the tap shape and the \
 perspective differ. `[design]`\n\n",
     );
-    s.push_str(&format!("datum: sha256 {} — ONE address, three registrations.\n\n", hex(&datum)));
+    s.push_str(&format!(
+        "datum: sha256 {} — ONE address, three registrations.\n\n",
+        hex(&datum)
+    ));
     s.push_str("| site | perspective | tap (window/stride/reduction) | presence | frames | verdict | own acc | contrast | frame digest |\n");
     s.push_str("|---|---|---|---|---|---|---|---|---|\n");
 
     let mut present_views = 0;
     let mut fps: Vec<u64> = Vec::new();
     for (id, name, perspective, tap_label) in [
-        (1u64, "human-dashboard", "hatched-2x2 8×13", format!("{}/{} mean", 5 * dt, dt)),
+        (
+            1u64,
+            "human-dashboard",
+            "hatched-2x2 8×13",
+            format!("{}/{} mean", 5 * dt, dt),
+        ),
         (2, "watcher", "hatched-2x2 8×13", "1/1 last".to_string()),
     ] {
         if let Some(Render::View { frames, report, .. }) = digest.pull(datum, SiteId(id)) {
@@ -326,7 +344,10 @@ the flow. The grade rides with every render — no ungraded frames exist in this
     }
     Some((
         s,
-        DigestStats { present_views, absent_frames },
+        DigestStats {
+            present_views,
+            absent_frames,
+        },
     ))
 }
 
@@ -339,7 +360,10 @@ pub fn demo_digest(dir_arg: Option<&str>, rail_arg: Option<&str>) -> String {
     match load_box_samples(&dir) {
         Ok(samples) => match digest_report(&samples, rail, &dir.display().to_string()) {
             Some((report, _)) => report,
-            None => format!("digest demo: rail `{rail}` not carried by the samples in {}\n", dir.display()),
+            None => format!(
+                "digest demo: rail `{rail}` not carried by the samples in {}\n",
+                dir.display()
+            ),
         },
         Err(e) => {
             // Honest fallback: the embedded excerpt of the SAME real stream.
@@ -381,15 +405,7 @@ pub fn players_report() -> String {
     let records: Vec<TimestampedRecord> = samples
         .iter()
         .enumerate()
-        .map(|(i, s)| {
-            TimestampedRecord::new(
-                (i / probe::AGENTS) as u64,
-                s.x,
-                s.y,
-                s.vx,
-                s.vy,
-            )
-        })
+        .map(|(i, s)| TimestampedRecord::new((i / probe::AGENTS) as u64, s.x, s.y, s.vx, s.vy))
         .collect();
 
     let mut digest = Digest::new();
@@ -424,7 +440,9 @@ pub fn players_report() -> String {
     }
 
     let mut s = String::new();
-    s.push_str("### Engine demo: players — one spasim tick, three panel geometries, one price list\n\n");
+    s.push_str(
+        "### Engine demo: players — one spasim tick, three panel geometries, one price list\n\n",
+    );
     s.push_str(&format!(
         "The server committed ONE tick of the pinned E5 universe ({} ships x {} ticks of real \
 `spasim` v0.5.0 state, content-addressed as datum sha256 {}). It rendered nothing: three \
@@ -440,7 +458,7 @@ every render. `[real]` field, `[design]` geometry law.\n\n",
     for (id, name, _, alphabet) in &players {
         match digest.pull(datum, *id) {
             Some(Render::View { frames, report, .. }) => {
-                let layout = layout_of(&report.encoding);
+                let layout = layout_of(report.encoding);
                 s.push_str(&format!(
                     "| {name} | {} | {}×{} | {} | {} | {} | {} | {:.3} | {:.3} |\n",
                     report.encoding,
@@ -456,7 +474,10 @@ every render. `[real]` field, `[design]` geometry law.\n\n",
                 views.push((name.to_string(), frames));
             }
             other => {
-                s.push_str(&format!("| {name} | NOT RENDERED ({:?}) |\n", other.is_none()));
+                s.push_str(&format!(
+                    "| {name} | NOT RENDERED ({:?}) |\n",
+                    other.is_none()
+                ));
             }
         }
     }
@@ -518,9 +539,14 @@ pub fn tick_report(exp8_results: Option<&Path>) -> String {
         for i in 0..TICKS_PER_NODE {
             let mut d = [0u8; 32];
             for (j, chunk) in d.chunks_mut(8).enumerate() {
-                chunk.copy_from_slice(&fnv1a64_words(&[node, i, j as u64, wall_hint]).to_le_bytes());
+                chunk
+                    .copy_from_slice(&fnv1a64_words(&[node, i, j as u64, wall_hint]).to_le_bytes());
             }
-            ticks.push(Tick { hlc: h, seq: 0, state_digest: d });
+            ticks.push(Tick {
+                hlc: h,
+                seq: 0,
+                state_digest: d,
+            });
             h = h.merge(&h);
         }
     }
@@ -551,7 +577,13 @@ pub fn tick_report(exp8_results: Option<&Path>) -> String {
     }
     let trails_nothing = ticks.iter().all(|t| acc > t.hlc);
 
-    let name_of = |node: u64| clocks.iter().find(|c| c.0 == node).map(|c| c.1).unwrap_or("?");
+    let name_of = |node: u64| {
+        clocks
+            .iter()
+            .find(|c| c.0 == node)
+            .map(|c| c.1)
+            .unwrap_or("?")
+    };
     let mut s = String::new();
     s.push_str("### Engine demo: tick — experiment #8's measured clocks, united live\n\n");
     s.push_str(
@@ -580,7 +612,9 @@ ever corrected — ordering is the HLC total order. `[design]`\n\n",
         "same digest under reversed arrival: {}\n",
         if digest == digest_rev { "yes" } else { "NO" }
     ));
-    s.push_str(&format!("wall-hint rewrites: {rewrites} — skew is legal input, never corrected.\n"));
+    s.push_str(&format!(
+        "wall-hint rewrites: {rewrites} — skew is legal input, never corrected.\n"
+    ));
     s.push_str(&format!(
         "merged accumulator head: (wall {}, counter {}, node {}); head strictly after every tick: {}\n",
         acc.wall_hint, acc.counter, acc.node,
@@ -605,7 +639,9 @@ The offsets above are its measured values, pinned in tests/engine.rs T4.\n",
     let mut lines = 0;
     let mut digests: Vec<String> = Vec::new();
     for line in text.lines() {
-        let Some(at) = line.find("\"digest\":\"") else { continue };
+        let Some(at) = line.find("\"digest\":\"") else {
+            continue;
+        };
         let rest = &line[at + "\"digest\":\"".len()..];
         let Some(end) = rest.find('\"') else { continue };
         lines += 1;
@@ -622,7 +658,10 @@ is the ordering's, not the bytes'.)\n",
         path.display(),
         lines,
         digests.len(),
-        digests.first().map(|d| format!(": {}…", &d[..8])).unwrap_or_default(),
+        digests
+            .first()
+            .map(|d| format!(": {}…", &d[..8]))
+            .unwrap_or_default(),
     )
 }
 
@@ -662,7 +701,10 @@ mod tests {
         assert!((recs[0].x - 13.37696).abs() < 1e-9);
         assert_eq!(recs[0].vx, 0.0, "the first sample has no predecessor");
         assert_eq!(recs[1].t, 150, "every 5th sample of the 30 s series");
-        assert!((recs[2].vx - (12.98880 - 13.37696)).abs() < 1e-9, "Δ vs previous");
+        assert!(
+            (recs[2].vx - (12.98880 - 13.37696)).abs() < 1e-9,
+            "Δ vs previous"
+        );
         assert!(recs.iter().all(|r| r.y == 0.0 && r.vy == 0.0));
         assert!(rail_records(&samples, "NO_SUCH_RAIL").is_none());
     }
@@ -672,11 +714,17 @@ mod tests {
         let samples = embedded_samples();
         let (report, stats) = digest_report(&samples, "VDD_GPU", "embedded excerpt").unwrap();
         assert_eq!(stats.present_views, 2, "dashboard and watcher render");
-        assert_eq!(stats.absent_frames, 0, "the absent observer materialises NOTHING");
+        assert_eq!(
+            stats.absent_frames, 0,
+            "the absent observer materialises NOTHING"
+        );
         assert!(report.contains("NotPresent"));
         assert!(report.contains("frames materialised (digest.site_frames): 0"));
         // Every rendered row carries its verdict — no ungraded renders.
-        let rows: Vec<&str> = report.lines().filter(|l| l.contains("| present |")).collect();
+        let rows: Vec<&str> = report
+            .lines()
+            .filter(|l| l.contains("| present |"))
+            .collect();
         assert_eq!(rows.len(), 2);
         for row in rows {
             assert!(
@@ -703,14 +751,20 @@ mod tests {
     #[test]
     fn players_demo_grades_every_present_player() {
         let out = players_report();
-        assert_eq!(out.matches("| present |").count(), 0, "players table has no presence column");
+        assert_eq!(
+            out.matches("| present |").count(),
+            0,
+            "players table has no presence column"
+        );
         for p in ["badge", "rich", "premium"] {
             assert!(out.contains(&format!("| {p} |")), "{p} plays");
         }
         // Every player's row carries a verdict.
         let rows: Vec<&str> = out
             .lines()
-            .filter(|l| l.starts_with("| badge") || l.starts_with("| rich") || l.starts_with("| premium"))
+            .filter(|l| {
+                l.starts_with("| badge") || l.starts_with("| rich") || l.starts_with("| premium")
+            })
             .collect();
         assert_eq!(rows.len(), 3);
         for row in rows {

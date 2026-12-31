@@ -31,6 +31,25 @@ let report = evaluate(&Hatch2x2, &f.labels, &layout, &GradeOptions::default());
 println!("{}: {} (accuracy {})", report.encoding, report.verdict, report.accuracy_own);
 ```
 
+## Prior art & positioning
+
+Most streaming architectures make the server responsible for what each
+observer sees and grade nothing; `perspect` computes zero per-observer
+state server-side, renders every view as a byte-reproducible pure function
+of (tick, perspective-address) observer-side, and lets no view render
+unmeasured — the gate scores reader accuracy, confusion matrix and a
+decorative / partially legible / legible verdict *before* frames exist.
+The pieces have lineages: server-side interest management (Unreal Actor
+Relevancy; Liu & Theodoropoulos, ACM CSUR 2014), deterministic lockstep
+netcode, Legg et al.'s quasi-Hamming glyph design (IEEE CG&A 2017,
+DOI 10.1109/MCG.2016.66), RRDtool consolidation functions, and
+WCAG / ISO 18004 / Smartfonts (CHI 2016) measured-legibility gates. The
+novelty is the composition as engine invariants (I1–I3) and the legibility
+gate as a *runtime* gate — with per-neighbor deltas and verdicts in the
+repository README's "Prior art & positioning". Not to be confused with
+[`perspective`](https://github.com/perspective-dev/perspective), the
+streaming data-grid engine: different crate, no relation.
+
 Full documentation, the measured battery (noise sweeps, the geometry law),
 and the E5 reproduction live in the repository README:
 <https://github.com/SuperInstance/perspect>.

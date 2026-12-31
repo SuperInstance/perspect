@@ -204,9 +204,7 @@ pub fn tap(records: &[TimestampedRecord], shape: &TapShape, grid: &CellGrid) -> 
         dir: vec![0.0f64; cells],
         magnitude: vec![0.0f64; cells],
         labels: field::Labels::new(grid),
-        domain: shape
-            .domain
-            .unwrap_or((-1.0, -1.0, 1.0, 1.0)),
+        domain: shape.domain.unwrap_or((-1.0, -1.0, 1.0, 1.0)),
     };
     let Some(&last) = records.iter().max_by_key(|r| r.t) else {
         return empty();
@@ -214,7 +212,9 @@ pub fn tap(records: &[TimestampedRecord], shape: &TapShape, grid: &CellGrid) -> 
     let stride = shape.stride.max(1);
     let window = shape.window.max(1);
     let samples: Vec<Sample> = records.iter().map(|r| r.sample()).collect();
-    let domain = shape.domain.unwrap_or_else(|| field::domain_of(&samples, 0.08));
+    let domain = shape
+        .domain
+        .unwrap_or_else(|| field::domain_of(&samples, 0.08));
     let (x0, y0, x1, y1) = domain;
     let cw = (x1 - x0) / grid.cols as f64;
     // +y runs downwards through the rows, exactly as field::build keeps it.
@@ -231,7 +231,9 @@ pub fn tap(records: &[TimestampedRecord], shape: &TapShape, grid: &CellGrid) -> 
             // Records of this cell inside this bucket's window.
             let members: Vec<&TimestampedRecord> = records
                 .iter()
-                .filter(|r| r.t >= t0 && r.t < t1 && cell_of(r, x0, x1, y0, y1, cw, ch, grid) == cell)
+                .filter(|r| {
+                    r.t >= t0 && r.t < t1 && cell_of(r, x0, x1, y0, y1, cw, ch, grid) == cell
+                })
                 .collect();
             let v = reduce_bucket(&members, shape.reduction);
             // An empty bucket contributes a zero vector only to Mean/Quartile
@@ -261,6 +263,12 @@ pub fn tap(records: &[TimestampedRecord], shape: &TapShape, grid: &CellGrid) -> 
 }
 
 /// The cell a record falls in under the tap's domain (border-clamped).
+// clippy counts 8 parameters; the signature mirrors the tap's domain axes
+// (`_x1`/`_y0` are deliberate placeholders documenting the full domain
+// even where the clamped mapping needs only two corners). `tap` is a
+// frozen-semantics module — its bytes are pinned by the E6/T1–T4 proofs —
+// so the private signature is allowed, not restructured for a lint.
+#[allow(clippy::too_many_arguments)]
 fn cell_of(
     r: &TimestampedRecord,
     x0: f64,
@@ -326,8 +334,16 @@ mod tests {
         // x=10, y=0 lands in cell (0, 3): t=2 is last (v=2), t=1 is fastest
         // (v=9) — the same stream, two shapes, two magnitudes.
         let cell = grid.index(0, 3);
-        assert!((fl.magnitude[cell] - 2.0).abs() < 1e-12, "{:?}", fl.magnitude);
-        assert!((fm.magnitude[cell] - 9.0).abs() < 1e-12, "{:?}", fm.magnitude);
+        assert!(
+            (fl.magnitude[cell] - 2.0).abs() < 1e-12,
+            "{:?}",
+            fl.magnitude
+        );
+        assert!(
+            (fm.magnitude[cell] - 9.0).abs() < 1e-12,
+            "{:?}",
+            fm.magnitude
+        );
     }
 
     #[test]
@@ -338,11 +354,27 @@ mod tests {
         let records = [rec(0, 10.0, 1.0), rec(1, 10.0, 2.0), rec(2, 10.0, 3.0)];
         // stride 2 window 1: buckets {0}, {2} -> mean of (1, 3) = 2.
         let cell = grid.index(0, 3);
-        let thin = tap(&records, &TapShape::new(1, 2, Reduction::Mean).with_domain(domain), &grid);
-        assert!((thin.magnitude[cell] - 2.0).abs() < 1e-12, "{:?}", thin.magnitude);
+        let thin = tap(
+            &records,
+            &TapShape::new(1, 2, Reduction::Mean).with_domain(domain),
+            &grid,
+        );
+        assert!(
+            (thin.magnitude[cell] - 2.0).abs() < 1e-12,
+            "{:?}",
+            thin.magnitude
+        );
         // stride 1 window 2: buckets {0,1}, {1,2}, {2} -> mean of (1.5, 2.5, 3) = 7/3.
-        let fat = tap(&records, &TapShape::new(2, 1, Reduction::Mean).with_domain(domain), &grid);
-        assert!((fat.magnitude[cell] - 7.0 / 3.0).abs() < 1e-12, "{:?}", fat.magnitude);
+        let fat = tap(
+            &records,
+            &TapShape::new(2, 1, Reduction::Mean).with_domain(domain),
+            &grid,
+        );
+        assert!(
+            (fat.magnitude[cell] - 7.0 / 3.0).abs() < 1e-12,
+            "{:?}",
+            fat.magnitude
+        );
     }
 
     #[test]
@@ -350,7 +382,11 @@ mod tests {
         let grid = Layout::e5().grid;
         let domain = (0.0, -1.0, 400.0, 1.0);
         let records = [rec(0, 10.0, 3.7)];
-        let raw = tap(&records, &TapShape::new(1, 1, Reduction::Mean).with_domain(domain), &grid);
+        let raw = tap(
+            &records,
+            &TapShape::new(1, 1, Reduction::Mean).with_domain(domain),
+            &grid,
+        );
         let floored = tap(
             &records,
             &TapShape::new(1, 1, Reduction::Mean)
@@ -369,7 +405,11 @@ mod tests {
         let domain = (0.0, -1.0, 400.0, 1.0);
         let records: Vec<TimestampedRecord> =
             (0..4).map(|i| rec(i, 10.0, (i + 1) as f64)).collect();
-        let f = tap(&records, &TapShape::new(4, 4, Reduction::Quartile).with_domain(domain), &grid);
+        let f = tap(
+            &records,
+            &TapShape::new(4, 4, Reduction::Quartile).with_domain(domain),
+            &grid,
+        );
         // n=4 -> position (4-1)*3/4 = 2 of speeds 1,2,3,4 -> speed 3.
         let cell = grid.index(0, 3);
         assert!((f.magnitude[cell] - 3.0).abs() < 1e-12, "{:?}", f.magnitude);

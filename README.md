@@ -109,7 +109,7 @@ an index* — and a perspective worth holding is one measured to be legible.
 The library has no dependencies; the lab drives the real `spasim` universe.
 
 ```console
-$ cargo test                                   # 109 tests: 78 engine (E5 acceptance + T1–T4) + 31 runtime
+$ cargo test                                   # 110 tests: 78 engine (E5 acceptance + T1–T4) + 32 runtime
 $ cargo run --release -p perspect-lab -- e5     # the E5 reproduction
 $ cargo run --release -p perspect-lab -- noise-sweep
 $ cargo run --release -p perspect-lab -- fields
@@ -251,6 +251,60 @@ E5's tags, kept: `[real]` for data out of the actual `spasim` universe,
 human judgement that has not been made. The ASCII previews and contact
 sheet make that judgement cheap to attempt; they do not make it. Every
 table in `RESULTS-E6.md` is regenerable from pinned seeds.
+
+## Prior art & positioning
+
+Most streaming architectures make the server responsible for what each
+observer sees — per-client relevancy sets, per-reader projections,
+per-viewer payloads — and grade nothing. `perspect` inverts both halves:
+the engine holds only a hash-chained, HLC-ordered tape of world-state
+ticks and computes **zero per-observer state**, while every view is a
+byte-reproducible pure function of *(tick, perspective-address)* evaluated
+observer-side — and no view renders unmeasured. The legibility gate scores
+a perspective under the observer's own noise channel *before* drawing
+(reader accuracy, confusion matrix, decorative / partially legible /
+legible), the shape of a tap (window, stride, reduction, fidelity budget)
+is the declared mechanism by which one datum legitimately looks like
+different things in different places, and absent observers cost exactly
+zero bytes.
+
+A 2026-12-30 prior-art scan found no system combining these moves as
+engine invariants. Every individual move has a lineage, and the honest
+deltas — the five closest neighbors — are:
+
+| Nearest neighbor | Verdict | The delta vs perspect |
+|---|---|---|
+| **Server-side interest management / relevancy** — [Unreal Actor Relevancy](https://dev.epicgames.com/documentation/unreal-engine/actor-relevancy-in-unreal-engine); Liu & Theodoropoulos, [ACM CSUR 46(4), 2014](https://dl.acm.org/doi/10.1145/2535417) | PARTIAL prior art | The shipped alternative to I1 — and its inverse: every technique in the survey computes per-client delivery sets server-side, every tick. perspect's server holds no per-connection sets at all; filtering happens observer-side inside the tap/render. |
+| **Deterministic lockstep netcode** — RTS practice, e.g. [Yet Another Sim docs](https://docs.yetanothersim.com/developer/deterministic-lockstep/) | PARTIAL prior art | The closest whole-system cousin of I1+I2: a viewpoint-free server that never simulates, byte-identical clients. But clients replicate the *whole* simulation, not a chosen measured view — no perspective addressing, no legibility gate, and divergence is a bug to avoid rather than a measured property. |
+| **Legg et al., "Glyph Visualization: A Fail-Safe Design Scheme Based on Quasi-Hamming Distances"** — IEEE CG&A 37(2), 2017, [DOI 10.1109/MCG.2016.66](https://doi.org/10.1109/MCG.2016.66) | PARTIAL prior art | The nearest published theory to the geometry law (accuracy ↔ the alphabet's minimum Hamming distance). A design-time fail-safe guideline, though — not a runtime gate over a rendering pipeline with channel-noise models and issued verdicts. |
+| **RRDtool consolidation functions** — [rrdcreate(1)](https://manpages.debian.org/unstable/rrdtool/rrdcreate.1.en.html), 1997– | ESTABLISHED practice | AVERAGE/MIN/MAX/LAST over an interpolation window is almost isomorphic to `TapShape { window, reduction }`, decades older. It shapes values for plotting and never grades what a reader can learn from the resulting display. |
+| **Measured-legibility research + standards gates** — Smartfonts ([CHI 2016](https://dl.acm.org/doi/10.1145/2984511.2984554)); [WCAG 1.4.3](https://www.w3.org/TR/WCAG22/#contrast-minimum) gated in CI via axe/Lighthouse; [ISO/IEC 18004](https://law.resource.org/pub/us/cfr/ibr/inc/iec/iec.18004.2006.pdf) symbol grading | ESTABLISHED (measurement and gating, separately) | Reader-accuracy-under-noise as the measure, and pass/fail gates on legibility, are both established — offline, pre-deployment, on heuristics (contrast ratio, machine-decode grade). perspect unifies them as a per-tick, per-perspective, confusion-matrix-valued verdict riding every render. |
+
+The defensible novelty is therefore not any single piece — the pieces all
+have the lineages cited above — but (a) the **composition**: viewpoint-free
+tick tape + measured legibility gate on render + shaped taps +
+presence-gated digestion as engine invariants (I1–I3), and (b) **I3 as a
+*runtime* gate** whose error structure is a reader confusion matrix issued
+as a graded verdict before frames exist. All "no prior art found" claims
+here are scan outcomes, not proofs of non-existence.
+
+Two clarifications the same scan surfaced:
+
+- **Name space.** `perspect` is not
+  [`perspective`](https://github.com/perspective-dev/perspective)
+  (perspective-dev) — that is the well-known streaming data-grid /
+  WebAssembly visualization engine (~31.5k crates.io downloads at scan
+  time) sharing the namespace. No relation: this project grades
+  observation encodings and gates renders; it is not a data grid.
+- **HLC inversion.** Rust HLC crates already exist
+  ([hlc-kit](https://crates.io/crates/hlc-kit),
+  [hlc_clock](https://crates.io/crates/hlc_clock)), and standard HLC keeps
+  the physical component "close to wall time" as a design goal — `hlc-kit`
+  even *quarantines* remote timestamps past a drift bound.
+  `perspect::tick` inverts the priority: the physical component is a
+  `wall_hint` and ordering is logical-first, so extreme skew — experiment
+  #8's −474.7-day factory epoch — is *legal input*, merged and ordered,
+  never corrected and never rejected.
 
 ## Status and roadmap
 

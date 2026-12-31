@@ -41,8 +41,8 @@ pub type Address = [u8; 32];
 /// sha256 of a byte string — the digest engine's content address.
 pub(crate) fn sha256(data: &[u8]) -> Address {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     // Padding: 0x80, zeros, 64-bit big-endian bit length, to a multiple of 64.
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -191,6 +191,12 @@ impl Perspective {
 pub struct SiteId(pub u64);
 
 /// What a `pull` produced — or deliberately did not.
+// clippy would box `View::report`, but `Render` is published API (perspect
+// 0.2.0): boxing changes the public type surface every consumer
+// destructures. The size difference is a deliberate API-stability trade,
+// not an oversight — allowed here rather than "fixed" into a breaking
+// change.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Render {
     /// The site's presence handle was closed: zero frames materialised.
@@ -282,7 +288,12 @@ impl Digest {
 
     /// Register a site's perspective with a presence handle. Re-registering
     /// the same site replaces its perspective and resets its frame counter.
-    pub fn register(&mut self, site_id: SiteId, perspective: Perspective, presence: Arc<AtomicBool>) {
+    pub fn register(
+        &mut self,
+        site_id: SiteId,
+        perspective: Perspective,
+        presence: Arc<AtomicBool>,
+    ) {
         self.sites.insert(
             site_id,
             Site {
@@ -301,7 +312,9 @@ impl Digest {
     /// Frames this site has materialised across all pulls — the laziness
     /// measure: an absent site's counter stays exactly where it was.
     pub fn site_frames(&self, site_id: SiteId) -> u64 {
-        self.sites.get(&site_id).map_or(0, |s| s.frames_materialised)
+        self.sites
+            .get(&site_id)
+            .map_or(0, |s| s.frames_materialised)
     }
 
     /// Pull a render for one site of one datum.
@@ -320,7 +333,11 @@ impl Digest {
             });
         }
         let records = decode_records(&bytes)?;
-        let field = tap::tap(&records, &site.perspective.tap, &site.perspective.layout.grid);
+        let field = tap::tap(
+            &records,
+            &site.perspective.tap,
+            &site.perspective.layout.grid,
+        );
         let enc = site.perspective.encoding.encoding();
         let frames = enc.render(&field.labels, &site.perspective.layout);
         let report = grade::evaluate(
@@ -389,7 +406,9 @@ mod tests {
         // The 448-bit and 1e6-'a' vectors exercise every padding branch and
         // the multi-block schedule; both are the standard published KATs.
         assert_eq!(
-            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
         assert_eq!(
