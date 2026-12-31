@@ -68,29 +68,34 @@ fn second_snapshot() -> &'static str {
     lines.next().expect("fixture has two snapshot lines")
 }
 
+/// Publish an executable test script so it can never be exec'd while a
+/// writer still holds it: stage as `.part`, chmod, rename — the crate's own
+/// atomic-publish convention, here keeping the release-mode test race
+/// (`execve: Text file busy`) impossible.
+fn publish_script(dir: &Path, tag: &str, body: &str) -> PathBuf {
+    let script = dir.join(format!("{tag}.sh"));
+    let stage = dir.join(format!("{tag}.sh.part"));
+    write(&stage, body.as_bytes());
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::rename(&stage, &script).expect("rename");
+    script
+}
+
 /// A stand-in for the box instrument: identical contract, no live box needed.
 fn fake_box(dir: &Path, tag: &str, snapshot: &str) -> PathBuf {
     let snap = dir.join(format!("{tag}.snapshot"));
     write(&snap, snapshot.as_bytes());
-    let script = dir.join(format!("{tag}.sh"));
-    write(
-        &script,
-        format!("#!/bin/sh\ncat {}\n", snap.display()).as_bytes(),
-    );
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-    script
+    publish_script(dir, tag, &format!("#!/bin/sh\ncat {}\n", snap.display()))
 }
 
 /// An instrument that refuses, the way `box-state` does under its thermal
 /// guard (exit 3).
 fn refusing_box(dir: &Path, tag: &str, code: u8) -> PathBuf {
-    let script = dir.join(format!("{tag}.sh"));
-    write(
-        &script,
-        format!("#!/bin/sh\necho 'thermal guard: too hot' >&2\nexit {code}\n").as_bytes(),
-    );
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-    script
+    publish_script(
+        dir,
+        tag,
+        &format!("#!/bin/sh\necho 'thermal guard: too hot' >&2\nexit {code}\n"),
+    )
 }
 
 fn box_conf(name: &str, command: &Path, interval: Option<u64>, cap: u64) -> BoxStateConf {
