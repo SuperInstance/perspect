@@ -58,6 +58,12 @@
 
 pub mod encode;
 pub mod field;
+/// Intra-agent digestion: a content-addressed registry (private sha256)
+/// where one datum enters once, registers as different perspectives in
+/// different sites, and materialises renders only for present observers —
+/// each render carrying its `grade` verdict as the gate. `[design]` —
+/// engine-0.2 spike, `perspect-engine-design.md` §3.4/§7.
+pub mod digest;
 pub mod glyph;
 pub mod grade;
 pub mod noise;
@@ -65,6 +71,15 @@ pub mod panel;
 pub mod reader;
 pub mod rng;
 pub mod sheet;
+/// Shaped taps: timestamped ground-truth records -> the existing `Field`
+/// pipeline. The shape of the tap (window, stride, reduction, domain,
+/// fidelity) determines the presentation of the flow. `[design]` —
+/// engine-0.2 spike, §3.3/§7.
+pub mod tap;
+/// The united tick: HLC stamps, a skew-tolerant total order, and a
+/// hash-chained sequence digest — one timeline for all observers, no
+/// wall-clock authority. `[design]` — engine-0.2 spike, §3.1/§7.
+pub mod tick;
 
 pub use encode::{CellEncoding, Glyph3x5, Hatch2x2, Hatch3x3, Pulse12, Threshold};
 pub use field::{Field, Labels, Sample};
