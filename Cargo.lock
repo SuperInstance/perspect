@@ -10,11 +10,11 @@ checksum = "f100eeaf52095e59c696e7104aca9bcb99dd1a20a792be995e8bfd9612e132a4"
 
 [[package]]
 name = "perspect"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "perspect-lab"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "perspect",
  "spasim",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "perspect-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fleet-cell",
  "perspect",

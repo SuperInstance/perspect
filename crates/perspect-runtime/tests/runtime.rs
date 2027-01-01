@@ -636,7 +636,7 @@ fn renders_happen_for_present_observers_and_nowhere_else() {
     );
     let latest = fs::read_to_string(dir.join("out/dashboard/latest.txt")).unwrap();
     assert!(
-        latest.contains("perspect-runtime 0.3.0"),
+        latest.contains("perspect-runtime 0.3.1"),
         "provenance header: {latest}"
     );
     assert!(latest.contains("site dashboard"));
@@ -800,7 +800,7 @@ fn the_cli_reports_a_plan_runs_once_and_verifies_its_own_tape() {
     assert!(v.status.success());
     assert_eq!(
         String::from_utf8_lossy(&v.stdout).trim(),
-        "perspect-runtime 0.3.0"
+        "perspect-runtime 0.3.1"
     );
 
     let c = cli()
