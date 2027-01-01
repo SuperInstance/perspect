@@ -7,7 +7,7 @@ members = ["crates/perspect", "crates/perspect-lab", "crates/perspect-runtime"]
 # (its 0.3.0 demos ride the new engine channels); perspect carries its own
 # explicit 0.3.0 and perspect-runtime its own explicit 0.3.0 (tags v0.3.0
 # and runtime-v0.3.0).
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"
